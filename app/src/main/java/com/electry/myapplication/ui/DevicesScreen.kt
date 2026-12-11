@@ -75,6 +75,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import com.electry.myapplication.BatteryRuntime
 import com.electry.myapplication.DeviceConnectionStore
 import com.electry.myapplication.DeviceScanStore
 import com.electry.myapplication.Esp32SettingsStore
@@ -82,6 +83,7 @@ import com.electry.myapplication.ble.BleConnectionState
 import com.electry.myapplication.ble.BleManager
 import com.electry.myapplication.ble.BleProtocol
 import com.electry.myapplication.ble.BleScanDevice
+import com.electry.myapplication.ble.FirmwareEdition
 import com.electry.myapplication.ui.component.LocalBottomBarInset
 import com.sukisu.ultra.ui.component.material.TonalCard
 import kotlinx.coroutines.delay
@@ -537,7 +539,7 @@ private fun IdleView(scanned: Boolean, onScan: () -> Unit) {
                 DiagRow("蓝牙扫描回调", "$hits 次")
                 DiagRow("系统扫描错误", error.ifEmpty { "无" })
                 DiagRow("位置信息开关", if (locationOn) "已开启" else "已关闭")
-                DiagRow("目标广播名", "${BleProtocol.DEVICE_NAME_PREFIX}-ESP32")
+                DiagRow("目标广播名", BleProtocol.DEVICE_NAME_TARGET)
 
                 Spacer(Modifier.height(10.dp))
                 Text(
@@ -856,6 +858,10 @@ private fun ConnectedView(
     onDisconnect: () -> Unit,
 ) {
     val battery by BleManager.batteryData.collectAsState()
+    // 固件版本（江夏版 = 宿舍电量 / 社区版 = 板载电池），由 hello 帧和 data 帧的 ed 字段告知。
+    // 连上之前沿用上次记住的那一版（见 Esp32SettingsStore.firmwareEdition），不会先闪一屏老语义。
+    val edition by BleManager.firmwareEdition.collectAsState()
+    val isCommunity = edition == FirmwareEdition.COMMUNITY
 
     var visible by remember { mutableStateOf(false) }
     val scale by animateFloatAsState(
@@ -945,16 +951,41 @@ private fun ConnectedView(
                 Spacer(Modifier.height(12.dp))
                 InfoRow("MAC 地址", if (demoMode) "—" else (device?.address ?: "—"))
                 Spacer(Modifier.height(12.dp))
-                // ESP32 自己那颗电池（分压 + ADC），和下面宿舍剩余电量是两回事
+                // 固件版本：两版固件外观、屏幕内容完全一样，只有这里能一眼分出来。
+                // "—" = 从没连过带标识的固件（旧固件 / 首次使用）；一旦认出来就会落盘，
+                // 之后断开、冷启动都沿用这一版，不会退回"未知"。
+                InfoRow(
+                    "固件版本",
+                    when {
+                        demoMode -> "示例数据"
+                        edition == FirmwareEdition.COMMUNITY -> "社区版（板载电池）"
+                        edition == FirmwareEdition.JX -> "江夏版（宿舍电量）"
+                        else -> "—"
+                    },
+                )
+                Spacer(Modifier.height(12.dp))
+                // ESP32 自己那颗电池（分压 + ADC），和下面宿舍剩余电量是两回事。
+                // **社区版里它俩是同一颗电池**，所以下面那组宿舍语义的行整块不显示 ——
+                // 只留下"设备电池 4.02 V · 92%" + "预计可用 约 3.6 小时"
+                // （小时数由板载电池容量 600mAh ÷ 整机 130mA 折算，见 BatteryRuntime）。
                 InfoRow("设备电池", deviceBatteryLabel(battery))
-                Spacer(Modifier.height(12.dp))
-                InfoRow("剩余电量", battery?.let { "%.1f 度".format(it.kwh) } ?: "等待数据…")
-                Spacer(Modifier.height(12.dp))
-                InfoRow("宿舍容量", "${Esp32SettingsStore.dormCapacityKwh.toInt()} 度")
-                Spacer(Modifier.height(12.dp))
-                InfoRow("剩余百分比", battery?.let { "${it.percent.toInt()}%" } ?: "—")
-                Spacer(Modifier.height(12.dp))
-                InfoRow("预计可用", battery?.let { "${it.days} 天" } ?: "—")
+
+                if (isCommunity) {
+                    Spacer(Modifier.height(12.dp))
+                    InfoRow(
+                        "预计可用",
+                        BatteryRuntime.label(BatteryRuntime.hours(battery?.vbatPercent)),
+                    )
+                } else {
+                    Spacer(Modifier.height(12.dp))
+                    InfoRow("剩余电量", battery?.let { "%.1f 度".format(it.kwh) } ?: "等待数据…")
+                    Spacer(Modifier.height(12.dp))
+                    InfoRow("宿舍容量", "${Esp32SettingsStore.dormCapacityKwh.toInt()} 度")
+                    Spacer(Modifier.height(12.dp))
+                    InfoRow("剩余百分比", battery?.let { "${it.percent.toInt()}%" } ?: "—")
+                    Spacer(Modifier.height(12.dp))
+                    InfoRow("预计可用", battery?.let { "${it.days} 天" } ?: "—")
+                }
             }
         }
 

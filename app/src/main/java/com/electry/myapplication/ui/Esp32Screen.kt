@@ -16,7 +16,9 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.Bedtime
+import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.BrightnessMedium
+import androidx.compose.material.icons.rounded.FitScreen
 import androidx.compose.material.icons.rounded.Lightbulb
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Palette
@@ -48,9 +50,11 @@ import com.electry.myapplication.R
 import com.electry.myapplication.ble.BleConnectionState
 import com.electry.myapplication.ble.BleManager
 import com.electry.myapplication.ble.BleProtocol
+import com.electry.myapplication.ble.FirmwareEdition
 import com.electry.myapplication.ble.ScreenCal
 import com.electry.myapplication.ui.component.LocalBottomBarInset
 import com.sukisu.ultra.ui.component.material.SegmentedColumn
+import com.sukisu.ultra.ui.component.material.SegmentedDropdownItem
 import com.sukisu.ultra.ui.component.material.SegmentedListItem
 import com.sukisu.ultra.ui.component.material.TonalCard
 
@@ -63,6 +67,11 @@ import com.sukisu.ultra.ui.component.material.TonalCard
  *   → 宿舍电量上限 → 同步电池配色 → 屏幕屏保 → 屏幕亮度 → 氛围灯开关 → 氛围灯亮度（开关关着时隐藏）
  *   → 氛围灯流动（强度 / 周期 / 色彩流动）→ 灯带方向反转
  *   → 屏幕颜色校准（校准固定放最后，它是需要盯着实体屏调的）。
+ *
+ * **固件版本会改这一页的构成**（版本取自 hello / data 帧的 ed，已落盘）：
+ * 社区版不联网、电量来自板载电池，「查询房间 / 获取频率 / 宿舍电量上限」三张卡整块不渲染，
+ * 标题下多一行"社区版 · 不联网，电量来自板载电池"。江夏版与新固件行为完全不变。
+ * 版本只在**认出设备之后**才变，没连设备时沿用上一次 —— 所以用户不会看到"先江夏再跳社区"。
  *
  * 2026-11-06 起固件的取数/休眠策略改了：开机取一次电量后**继续清醒**，
  * 直到 App 连续 2 分钟没有下发任何数据才关 WiFi 休眠（之前是"取到就睡"）。
@@ -78,9 +87,23 @@ import com.sukisu.ultra.ui.component.material.TonalCard
  * 亮度与校准以硬件为准：滑块初始值来自固件上报（data 帧 bright / ack 回传的生效值），
  * 松手才下发，避免把拖动过程中的中间值逐帧刷给固件。
  */
+
+/**
+ * 「液面贴合」下拉菜单的两项：协议值与中文标签一一对应。
+ *
+ * 顺序固定（0 = 风格1 / 1 = 风格2），固件那边也是 0/1，
+ * 所以即使 App 与固件版本错开，序号意义也是一致的。
+ * 风格1 = 液柱贴满外壳内壁（当前工程 page_1_init.c）；
+ * 风格2 = 液柱四周留一道黑边（beken_generated 那份）。
+ */
+private val LIQUID_FIT_KEYS = listOf(BleProtocol.FIT_SHELL, BleProtocol.FIT_GAP)
+private val LIQUID_FIT_LABELS = listOf("风格1", "风格2")
+
 @Composable
 fun Esp32Screen(onOpenWallpaper: () -> Unit = {}) {
     val bleState by BleManager.connectionState.collectAsState()
+    // 连不上时给用户的一句话（系统蓝牙占用这台设备之类），null 就不显示
+    val connectHint by BleManager.connectHint.collectAsState()
     val ack by BleManager.commandAck.collectAsState()
     val hwBright by BleManager.hardwareBrightness.collectAsState()
     val hwPoll by BleManager.hardwarePollInterval.collectAsState()
@@ -89,6 +112,13 @@ fun Esp32Screen(onOpenWallpaper: () -> Unit = {}) {
     val battery by BleManager.batteryData.collectAsState()
     // 固件当前查询的房间（楼栋为原始值，界面只显示楼号）
     val hwRoom by BleManager.hardwareRoom.collectAsState()
+
+    /* 固件版本 = 这一页"哪些设置项有意义"的总开关。
+     * 社区版不联网，电量来自板载电池，所以「查询房间 / 获取频率 / 宿舍电量上限」三张卡
+     * 对它没有任何作用（固件会忽略，改完也不会有反应）—— 整块不显示，比置灰更干净。
+     * 版本取自"上次连的那台"并已落盘：没连设备时沿用上一次，不会先按江夏版渲染再跳。 */
+    val edition by BleManager.firmwareEdition.collectAsState()
+    val isCommunity = edition == FirmwareEdition.COMMUNITY
 
     // 乐鑫品牌 logo：与底栏「ESP32S3」用的是同一个 vector drawable。
     // 连接卡片原本是通用的 Memory 芯片图标，换成厂商标之后，"这一整页是那台
@@ -160,6 +190,14 @@ fun Esp32Screen(onOpenWallpaper: () -> Unit = {}) {
     // 灯带方向（数据链头尾对调）。装反了拨一下，不必重接线也不必改固件常量。
     val ambientReverse = Esp32SettingsStore.ambientReverse
 
+    /* 液面贴合风格：风格1（贴着外壳）/ 风格2（与外壳留一道缝）。
+     *
+     * 两个值都只是固件里 page_1_between 的几何数值（见 BleProtocol.ACTION_LIQUID_FIT），
+     * 切换只摆几何、不动电量液面高度，所以立刻生效。
+     * 顺序与命名见 [LIQUID_FIT_KEYS] / [LIQUID_FIT_LABELS]。 */
+    val liquidFit = Esp32SettingsStore.liquidFit
+    val liquidFitIndex = LIQUID_FIT_KEYS.indexOf(liquidFit).coerceAtLeast(0)
+
     // 硬件上报的亮度回流到滑块（拖动过程中不打断用户操作）
     LaunchedEffect(hwBright) {
         hwBright?.let { if (!brightnessDragging) brightness = it.toFloat() }
@@ -183,6 +221,13 @@ fun Esp32Screen(onOpenWallpaper: () -> Unit = {}) {
 
     // 收到指令回执时提示。
     // pending = 指令先写进了固件 NVS（此刻设备还在休眠），唤醒后固件会把暂存值提上来。
+    //
+    // 2026-12-04：**成功的普通回执不再显示**。以前每发一条指令，标题下面就多一行
+    // 「✓ cap 已执行（80）」这类调试口吻的文本，用户明确要求删掉 —— 指令真的生效了
+    // 是常态，没必要把协议原样摊在界面上。保留两种必须让人看见的：
+    //   · 暂存（⏳）：改了屏上却没反应，不说清楚会被当成坏了；
+    //   · 失败（✗）：出问题了得知道。
+    // 成功时置空，顺手把上一条「⏳ 已暂存」清掉 —— 它的使命就是等到这一刻。
     LaunchedEffect(ack) {
         ack?.let {
             // 心跳回执每 60 秒一条，绝不能弹提示 —— 否则设置页会一直闪
@@ -191,8 +236,7 @@ fun Esp32Screen(onOpenWallpaper: () -> Unit = {}) {
                 it.pending ->
                     "⏳ ${it.action} 已暂存，设备唤醒后自动生效" +
                         if (it.msg.isNotEmpty()) "（${it.msg}）" else ""
-                it.ok ->
-                    "✓ ${it.action} 已执行" + if (it.msg.isNotEmpty()) "（${it.msg}）" else ""
+                it.ok -> ""
                 else ->
                     "✗ ${it.action} 失败" + if (it.msg.isNotEmpty()) ": ${it.msg}" else ""
             }
@@ -270,7 +314,19 @@ fun Esp32Screen(onOpenWallpaper: () -> Unit = {}) {
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.SemiBold,
             )
-            // 最近一次指令回执：暂存类指令必须让用户看见「重新上电才生效」，
+            // 社区版说明：这一页少掉的三张卡不是被藏坏了，是那台设备压根不联网。
+            // 只占一行小字，和标题同块，不额外占一张卡。
+            if (isCommunity) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = "社区版 · 不联网，电量来自板载电池",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            // 只显示「已暂存」与「失败」：成功回执属于协议细节，不占界面
+            // （2026-12-04 用户要求删掉「✓ cap 已执行（…）」这类调试口吻的行）。
+            // 但暂存类指令必须让用户看见「重新上电才生效」，
             // 否则拖着滑块、屏幕却没反应，会被当成坏了。
             if (lastAck.isNotEmpty()) {
                 Spacer(Modifier.height(2.dp))
@@ -324,6 +380,34 @@ fun Esp32Screen(onOpenWallpaper: () -> Unit = {}) {
                 )
             }
 
+            // ①.5 连接失败提示：只在"建链就失败"时出现（status 133 / 已成配对）。
+            // 这类失败用户从现象上根本推不出来（扫得到、一点就秒回未连接），
+            // 所以必须在界面上直接告诉他去系统蓝牙里取消配对，重烧固件是没用的。
+            connectHint?.takeIf { !connected }?.let { hint ->
+                item {
+                    TonalCard(modifier = Modifier.padding(horizontal = 16.dp)) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(16.dp),
+                            verticalAlignment = Alignment.Top,
+                        ) {
+                            Icon(
+                                Icons.Rounded.Bluetooth,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Text(
+                                text = hint,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+
             // ② 休眠提示：App 连续 2 分钟没下发数据（且已退出前台）后出现。
             //    屏幕仍然亮着（显示最后一次读数），但设备不再联网，任何改动都只能
             //    写进 NVS，重新上电才会应用 —— 这条提示就是唯一能让用户明白
@@ -363,63 +447,83 @@ fun Esp32Screen(onOpenWallpaper: () -> Unit = {}) {
                 }
             }
 
-            // ③ 查询房间：楼栋 / 编号 / 房间号。休眠后改动只存 NVS，下次上电取数才用新房间
-            item {
-                TonalCard(modifier = Modifier.padding(horizontal = 16.dp)) {
-                    RoomSettingCard(
-                        room = Esp32SettingsStore.room,
-                        // 未连接时没有硬件值可比，状态显示"未同步"
-                        hardware = if (connected) hwRoom else null,
-                        enabled = connected,
-                        onApply = { cfg ->
-                            // 先存本地（未连接时下次连上自动补发），再尝试下发
-                            Esp32SettingsStore.setRoom(cfg)
-                            if (connected) BleManager.sendRoom(cfg)
+            // ③④④b 三张卡只在江夏版里有意义：社区版不联网，房间/频率/容量对它不起作用，
+            // 整块不渲染（固件那边也会忽略这三条指令，留着只会让人以为点了没反应）。
+            if (!isCommunity) {
+                // ③a WiFi 网络：设备连哪个路由器。放在房间之前 —— 没网的话
+                //     房间填得再对也取不到数，先解决"能不能上网"。
+                item {
+                    WifiNetworkCard(
+                        ssid = Esp32SettingsStore.wifiSsid,
+                        onApply = { ssid, pass ->
+                            // 先存本地（下次打开这张卡还能看到），再尝试下发。
+                            // 注意 WiFi **不做"连上自动补推"**：本地密码可能已经过期，
+                            // 自动推一遍等于把设备推下网，只有用户点「下发」才改。
+                            Esp32SettingsStore.setWifi(ssid, pass)
+                            if (connected) BleManager.sendWifi(ssid, pass)
                         },
+                        modifier = Modifier.padding(horizontal = 16.dp),
                     )
                 }
-            }
 
-            // ④ 获取频率：设备是"开机取一次"，所以这个设置只在下次上电时起作用
-            item {
-                TonalCard(modifier = Modifier.padding(horizontal = 16.dp)) {
-                    // 不再套一层 16dp 内边距：那会让这一行比页内其他行矮一截又瘦一圈
-                    PollIntervalPicker(
-                        // 休眠时固件不会更新"当前值"，用本地暂存值兜住，避免点了没反应
-                        selectedMs = stagedPoll ?: hwPoll,
-                        enabled = connected,
-                        onSelect = { ms ->
-                            stagedPoll = ms
-                            BleManager.sendCommand(BleProtocol.ACTION_POLL_INTERVAL, ms)
-                        },
-                    )
+                // ③ 查询房间：楼栋 / 编号 / 房间号。休眠后改动只存 NVS，下次上电取数才用新房间
+                item {
+                    TonalCard(modifier = Modifier.padding(horizontal = 16.dp)) {
+                        RoomSettingCard(
+                            room = Esp32SettingsStore.room,
+                            // 未连接时没有硬件值可比，状态显示"未同步"
+                            hardware = if (connected) hwRoom else null,
+                            enabled = connected,
+                            onApply = { cfg ->
+                                // 先存本地（未连接时下次连上自动补发），再尝试下发
+                                Esp32SettingsStore.setRoom(cfg)
+                                if (connected) BleManager.sendRoom(cfg)
+                            },
+                        )
+                    }
                 }
-            }
 
-            // ④b 宿舍电量上限：只影响「剩余度数 → 百分比」这一步换算，不下发给固件。
-            //    放在获取频率之后，因为它跟"数据怎么读"是一组，跟屏幕/灯效无关。
-            //    未连接也能改：这是纯 App 侧参数，改完主页立刻按新上限重算。
-            //    整页统一"单行、无副标题"：这一行也不带任何说明文字。
-            item {
-                TonalCard(modifier = Modifier.padding(horizontal = 16.dp)) {
-                    OptionRow(
-                        title = "宿舍电量上限",
-                        icon = Icons.Rounded.BatteryChargingFull,
-                        onClick = { capacityDialog = true },
-                        trailing = {
-                            Text(
-                                "${Esp32SettingsStore.dormCapacityKwh.toInt()} 度",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            Icon(
-                                Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        },
-                    )
+                // ④ 获取频率：设备是"开机取一次"，所以这个设置只在下次上电时起作用
+                item {
+                    TonalCard(modifier = Modifier.padding(horizontal = 16.dp)) {
+                        // 不再套一层 16dp 内边距：那会让这一行比页内其他行矮一截又瘦一圈
+                        PollIntervalPicker(
+                            // 休眠时固件不会更新"当前值"，用本地暂存值兜住，避免点了没反应
+                            selectedMs = stagedPoll ?: hwPoll,
+                            enabled = connected,
+                            onSelect = { ms ->
+                                stagedPoll = ms
+                                BleManager.sendCommand(BleProtocol.ACTION_POLL_INTERVAL, ms)
+                            },
+                        )
+                    }
+                }
+
+                // ④b 宿舍电量上限：只影响「剩余度数 → 百分比」这一步换算，不下发给固件。
+                //    放在获取频率之后，因为它跟"数据怎么读"是一组，跟屏幕/灯效无关。
+                //    未连接也能改：这是纯 App 侧参数，改完主页立刻按新上限重算。
+                //    整页统一"单行、无副标题"：这一行也不带任何说明文字。
+                item {
+                    TonalCard(modifier = Modifier.padding(horizontal = 16.dp)) {
+                        OptionRow(
+                            title = "宿舍电量上限",
+                            icon = Icons.Rounded.BatteryChargingFull,
+                            onClick = { capacityDialog = true },
+                            trailing = {
+                                Text(
+                                    "${Esp32SettingsStore.dormCapacityKwh.toInt()} 度",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Icon(
+                                    Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            },
+                        )
+                    }
                 }
             }
 
@@ -437,6 +541,38 @@ fun Esp32Screen(onOpenWallpaper: () -> Unit = {}) {
                                 onCheckedChange = { on -> applyColorSync(on) },
                             )
                         },
+                    )
+                }
+            }
+
+            // ⑤b 液面贴合风格：液柱和电池外壳之间留不留那道缝。
+            //     两种风格的差别只是固件里 page_1_between 的 x/y/w/h/radius 五个数值
+            //     （风格1 贴合 10/25/152×287/26，风格2 留缝 14/29/144×279/20），
+            //     空电遮罩高度两套都是 304 —— 所以切换后液面高度不变，只改四周缝隙的宽窄。
+            //     用两张缩略图而不是下拉菜单：差别就是"有没有那道缝"，画出来比说清楚更快。
+            //     放这里（配色下面、屏保上面）：和配色一样是"屏幕长什么样"的事，
+            //     且切换立即生效，不像校准需要盯着实体屏慢慢调。
+            item {
+                TonalCard(modifier = Modifier.padding(horizontal = 16.dp)) {
+                    SegmentedColumn(
+                        content = listOf(
+                            {
+                                SegmentedDropdownItem(
+                                    icon = Icons.Rounded.FitScreen,
+                                    title = "液面贴合",
+                                    items = LIQUID_FIT_LABELS,
+                                    enabled = true,
+                                    selectedIndex = liquidFitIndex,
+                                    onItemSelected = { idx ->
+                                        val fit = LIQUID_FIT_KEYS[idx]
+                                        // 先落 App 本地：没连设备时下次连上自动补推，
+                                        // 已连接时界面能立刻回显用户的选择
+                                        Esp32SettingsStore.setLiquidFit(fit)
+                                        if (connected) BleManager.sendLiquidFit(fit)
+                                    },
+                                )
+                            },
+                        ),
                     )
                 }
             }

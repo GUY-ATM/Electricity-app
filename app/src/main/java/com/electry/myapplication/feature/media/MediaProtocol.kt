@@ -267,6 +267,8 @@ object MediaProtocol {
      *
      * [posSec] / [durSec] 单位是**秒**（附录 A.2 的示例里 pos=120 指的是秒），
      * 换算在调用方做，这里不收毫秒，避免两处各乘一次 1000。
+     * 同一时刻的毫秒值另走可选字段 `posms`（见 [posMs]）—— 只给固件的进度条
+     * 校准用，电脑端继续读 `pos`，两边的字段都保持原样。
      *
      * [vol] 是媒体音量的**档位**（0..vmax），不是百分比 —— Android 的档位上限
      * 因机型而异（常见 15，有的 25/30）。所以 [vmax] 必须一起发，否则电脑端
@@ -283,12 +285,24 @@ object MediaProtocol {
         flags: Int,
         title: String,
         artist: String,
+        /**
+         * 同一时刻的**毫秒**进度，随帧一起发，给固件的进度条做校准锚点。
+         *
+         * 为什么需要它（2026-12-04）：屏上进度条改成"固件自己按毫秒向前走、
+         * 收到帧才校正"。只有整秒的 `pos` 时，校准误差最大 ±1 秒，每次校正
+         * 都会看到条轻微回跳；毫秒值把误差压到传输延迟的量级（几十毫秒）。
+         *
+         * **可选字段**：负值 = 不带（保持旧帧形状）。固件用宽松的字符串扫描
+         * 读字段，读不到就退回 `pos*1000 + 500` 的中点估计，旧固件则直接忽略。
+         */
+        posMs: Int = -1,
     ): ByteArray {
-        val head = buildString(72) {
+        val head = buildString(88) {
             append("{\"op\":").append(OP_STATE)
             append(",\"seq\":").append(seq and 0xFF)
             append(",\"st\":").append(st)
             append(",\"pos\":").append(posSec.coerceAtLeast(0))
+            if (posMs >= 0) append(",\"posms\":").append(posMs)
             append(",\"dur\":").append(durSec.coerceAtLeast(0))
             append(",\"vol\":").append(vol)
             append(",\"vmax\":").append(vmax.coerceAtLeast(0))

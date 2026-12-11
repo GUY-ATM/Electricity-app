@@ -9,10 +9,10 @@
   <img src=".github/assets/shot-settings.png" alt="设置页与主页" width="24%">
 </p>
 
-<h1 align="center">🔌 宿舍电量</h1>
+<h1 align="center">🔌 小e</h1>
 
 <p align="center">
-  把宿舍剩余电量做成一颗能摸得到的电池 —— 手机看数据，桌面摆件看液面<br>
+  宿舍电量助手 —— 把宿舍剩余电量做成一颗能摸得到的电池，手机看数据，桌面摆件看液面<br>
   App ⇄ 蓝牙 ⇄ ESP32-S3 ⇄ 宿舍电量接口，全程不需要登录第三方小程序
 </p>
 

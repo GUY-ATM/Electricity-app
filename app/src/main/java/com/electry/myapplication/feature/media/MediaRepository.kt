@@ -49,6 +49,18 @@ object MediaRepository {
     private const val TAG = "MediaRelay"
 
     /**
+     * 位置跳变的判定阈值（毫秒）。
+     *
+     * 两次校正帧之间，正常播放只会让位置前进"间隔那么长"。超出这个量就
+     * 不可能是播放，只可能是用户拖了进度条 / 播放器自己跳了。此时必须
+     * 立刻补一帧：屏上的进度条由固件本地推进，不补的话它要按自己的时钟
+     * 慢慢追过去（最长一个同步周期 = 10 秒），看起来像"拖了没反应"。
+     *
+     * 2.5 秒比任何同步间隔都短，又远大于"播放器报位置有几十毫秒抖动"。
+     */
+    private const val SEEK_JUMP_MS = 2_500L
+
+    /**
      * 封面边长。**必须与固件 `media_view.h` 的 `MV_BOX` 相等** ——
      * 固件按 1:1 贴图，尺寸不一致时多出来的部分会被裁掉、不够的部分留黑。
      *
@@ -302,6 +314,17 @@ object MediaRepository {
 
     private var seqCounter = 0
     private var lastReportAt = 0L
+
+    /**
+     * 上一次**成功发出去**的那一帧里的播放位置，以及发出去的时刻。
+     *
+     * 只用于「用户拖了进度条」的检测：两次校正帧之间，如果播放器报的位置
+     * 与"上次那帧 + 这段时间"差出 2.5 秒以上，说明不是正常播放，而是 seek
+     * 或者切歌。此时立刻补一帧 —— 不补的话屏上的条（现在由固件本地推进）
+     * 要按自己的节奏慢慢追过去，看起来像"拖了没反应"。
+     */
+    private var lastSentPosMs = 0L
+    private var lastSentWallMs = 0L
 
     /** 上一次上报时的"内容指纹"，用来判断"变了没有" */
     private var lastSignature = ""
@@ -711,6 +734,8 @@ object MediaRepository {
         _lastEvent.value = "中继已开启"
         lastSignature = ""
         lastReportAt = 0L
+        lastSentWallMs = 0L
+        lastSentPosMs = 0L
 
         loopJob = scope.launch {
             // ① 状态一变就报（标题/歌手/播放态/时长），进度变化不触发 ——
@@ -751,10 +776,25 @@ object MediaRepository {
                      * 最后一道保险。不管中间是链路忙、通道短暂不可用还是渲染失败，
                      * 只要状态里那句和已上屏的不一致，这里就会重新排一次。
                      * 幂等（[lastTextKey] 拦着），正常情况下这一行什么也不做。 */
-                    maybeSendText(NowPlayingBridge.state.value)
-                    val due = System.currentTimeMillis() - lastReportAt >=
-                        MediaSettingsStore.reportIntervalMs
-                    if (due) report(frameSeq())
+                    val s = NowPlayingBridge.state.value
+                    maybeSendText(s)
+                    /* **seek 检测**（2026-12-04）：屏上的进度条现在由固件
+                     * 自己按毫秒推进，帧只做校正。正常播放时固件走得和手机
+                     * 一样快，但"拖进度条"这种事它猜不到 —— 固件还以为在
+                     * 原处继续走，直到下一个同步周期才被一帧拽过去。
+                     * 这里用"上次发出去的位置 + 经过时间"当预期值，偏出
+                     * [SEEK_JUMP_MS] 就立刻补一帧。暂停时也查：暂停状态下
+                     * 拖进度条，位置同样会变。 */
+                    val nowWall = System.currentTimeMillis()
+                    val expectedPos = if (s.playing) {
+                        lastSentPosMs + (nowWall - lastSentWallMs)
+                    } else {
+                        lastSentPosMs
+                    }
+                    val seeked = s.hasSession && lastSentWallMs > 0L &&
+                        kotlin.math.abs(s.positionMs - expectedPos) > SEEK_JUMP_MS
+                    val due = nowWall - lastReportAt >= MediaSettingsStore.reportIntervalMs
+                    if (seeked || due) report(frameSeq(), s)
                 }
             }
             /* ②b 音量变化 → 立刻补一帧。
@@ -790,6 +830,8 @@ object MediaRepository {
                         coverCache.clear()
                         lastSignature = ""
                         lastReportAt = 0L
+                        lastSentWallMs = 0L
+                        lastSentPosMs = 0L
                         /* 指纹也要清：设备可能重启过，屏上那张封面早就没了。
                          * 只清 coverCache 不清指纹的话，同一首歌的指纹没变，
                          * maybeSendArt() 会直接 return，封面永远不再重发。
@@ -914,6 +956,9 @@ object MediaRepository {
             // 标题/歌手的字节预算交给协议层裁（那里才知道整帧的 200 字节上限）
             title = state.title,
             artist = state.artist,
+            /* 毫秒进度只给固件的进度条校准用：屏上现在是"固件自己按毫秒走、
+             * 收到帧才校正"，只靠整秒的 pos 会把校正误差放大到 ±1 秒。 */
+            posMs = state.positionMs.coerceAtLeast(0L).toInt(),
         )
         /* 图文（40 多片）正在占通道时先不发状态帧：一帧 200 字节插进去很容易
          * 撞上"上一片还在途"的窗口，白等几百毫秒还可能把文字的节奏挤歪。
@@ -926,6 +971,8 @@ object MediaRepository {
         }
         if (ok) {
             lastReportAt = System.currentTimeMillis()
+            lastSentPosMs = state.positionMs
+            lastSentWallMs = lastReportAt
             _reportCount.value += 1
         } else if (!bulkBusy) {
             Log.d(TAG, "状态上报未受理（链路忙或未连接）")

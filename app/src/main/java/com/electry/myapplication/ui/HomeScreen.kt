@@ -71,19 +71,24 @@ import com.electry.myapplication.DeviceConnectionStore
 import com.electry.myapplication.AnimEasing
 import com.electry.myapplication.AnimationStore
 import com.electry.myapplication.AppIntro
+import com.electry.myapplication.BatteryRuntime
 import com.electry.myapplication.DemoModeStore
 import com.electry.myapplication.DemoUsage
 import com.electry.myapplication.Esp32SettingsStore
 import com.electry.myapplication.R
 import com.electry.myapplication.StatsPeriod
 import com.electry.myapplication.StatsPeriodStore
+import com.electry.myapplication.UsageKind
 import com.electry.myapplication.UsageStore
+import com.electry.myapplication.ble.BleManager
 import com.electry.myapplication.ble.BleProtocol
+import com.electry.myapplication.ble.FirmwareEdition
 import com.electry.myapplication.ui.component.LocalBottomBarInset
 import com.sukisu.ultra.ui.component.material.TonalCard
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
@@ -156,12 +161,19 @@ private fun AnimEasing.composeEasing(): Easing = when (this) {
     AnimEasing.BEZIER -> LinearOutSlowInEasing
 }
 
-// 统计卡片标题跟随周期；真实模式的柱子来自 UsageStore（设备真实上报的剩余度数），
-// 演示模式来自 DemoUsage（伪造，但不写库、坐标轴一致）
-private fun usageTitle(period: StatsPeriod): String = when (period) {
-    StatsPeriod.DAY -> "今日剩余电量"
-    StatsPeriod.WEEK -> "本周剩余电量"
-    StatsPeriod.MONTH -> "近一个月剩余电量"
+// 统计卡片标题跟随周期 + 版本：
+//   江夏版 —— "今日剩余电量"（纵轴是度，来自宿舍电量）
+//   社区版 —— "今日电池电量"（纵轴是 %，来自板载电池）
+// 真实模式的柱子来自 UsageStore（设备真实上报），演示模式来自 DemoUsage
+// （伪造，但不写库、坐标轴一致）
+private fun usageTitle(period: StatsPeriod, kind: UsageKind): String {
+    val prefix = when (period) {
+        StatsPeriod.DAY -> "今日"
+        StatsPeriod.WEEK -> "本周"
+        StatsPeriod.MONTH -> "近一个月"
+    }
+    val what = if (kind == UsageKind.BATTERY_PCT) "电池电量" else "剩余电量"
+    return prefix + what
 }
 
 /** 度数统一保留 1 位小数：柱顶数值和量程标注共用同一套格式，避免两处写法不一致 */
@@ -176,17 +188,41 @@ fun HomeScreen(
     // 数据来源优先级：
     //   1) 已连接 —— 用实时数据；
     //   2) 未连接但有上次缓存的快照 —— 用缓存（App 冷启动也能看到上次剩余电量）；
-    //   3) 从未拿到过数据 —— 回退占位默认值（按 80 度容量取 43%，保持量级一致）。
+    //   3) 暂无读数 —— 江夏版显示空液柱和「—」，不使用示例电量。
     val connection = DeviceConnectionStore.state
     val hasReading = connection.hasReading
-    // 占位值按用户设的容量同比例取 43%，量级才和真实读数一致（不再是写死的 80 度）
-    val remainingKwh = if (hasReading) connection.remainingKwh else Esp32SettingsStore.dormCapacityKwh * 0.43f
-    val remainingDays = if (hasReading) connection.remainingDays.toFloat() else 3f
-    val remainingRatio = if (hasReading) {
-        connection.remainingPercent / 100f
-    } else {
-        0.43f
-    }
+    val remainingKwh = connection.remainingKwh
+    val remainingDays = connection.remainingDays.toFloat()
+
+    /* 固件版本决定这一页的"语义"：
+     *   江夏版 —— 剩余电量以「度」为单位，还有"预计可用天数"。
+     *   社区版 —— 电量来源是板载电池，**没有"度"这个实体**（固件报的 kwh 只是
+     *             "容量 × 百分比"折出来的一个数），大数字直接显示这颗电池的**当前电压**；
+     *             右边那格改成"还能用几小时"（板载电池有电压也有容量，折一个量级出来）。
+     * 版本是"上次连的那台"（落盘），没连设备时沿用上一次，连上别的设备才换语义。 */
+    val edition by BleManager.firmwareEdition.collectAsState()
+    val isCommunity = edition == FirmwareEdition.COMMUNITY
+    val remainingRatio = if (hasReading) connection.remainingPercent / 100f else if (isCommunity) 0.43f else 0f
+    val battery by BleManager.batteryData.collectAsState()
+    /* 机身那颗电池的电压（固件上报 mV，这里换成 V）。
+     * 为什么不用百分比当大数字：percent 是固件按 13 点放电曲线插出来的，带负载时会来回跳；
+     * 电压是 ADC 实测值，抖动小、也更"实物"。null = 旧固件没这个字段 / 采样无效，界面显示 —。 */
+    val communityVolt = battery?.vbatMv?.let { it / 1000f }
+    /** 主页大数字要显示的量：江夏版是度数，社区版是电池电压（V） */
+    val remainingValue = if (isCommunity) (communityVolt ?: 0f) else remainingKwh
+    val remainingUnit = if (isCommunity) "V" else "度"
+
+    /* 「预计可用」：江夏版是天数，社区版是小时 —— 两版共用同一套数字动画，
+     * 只是喂进去的量不同（见 expectedValue）。
+     * 社区版没有电表和电流采样，算不出"几天"，但机身电池有电压（固件已换算成百分比）、
+     * 也有标称容量，按 600mAh ÷ 130mA 就能折出一个"拔了电还能撑多久"的参考值。
+     * 固件没报 vbatp（旧固件 / 采样无效）时 remainingHours 为 null，界面显示 —。 */
+    val remainingHours = if (isCommunity) BatteryRuntime.hours(battery?.vbatPercent) else null
+    /** 右侧卡片的值：江夏=天数，社区=小时 */
+    val expectedValue = if (isCommunity) (remainingHours ?: 0f) else remainingDays
+    val expectedUnit = if (isCommunity) "小时" else "天"
+    // 用电统计那套图的量纲也跟版本走（度 / %），两套历史各自独立存放
+    val usageKind = if (isCommunity) UsageKind.BATTERY_PCT else UsageKind.DORM_KWH
 
     // 数字滚动动画：剩余度数、预计天数首次入场从 0 涨到目标值，之后跟随数据平滑变化。
     // 关闭动画时初始值直接等于目标值，进入界面即为最终状态，无 0→目标 突变。
@@ -199,11 +235,16 @@ fun HomeScreen(
     // 入场 / 跟随各自按基准等比缩放，所以整页动画始终同时开始、同时结束。
     val introMs = AnimationStore.scaledDuration(INTRO_BASE_MS)
     val followMs = AnimationStore.scaledDuration(FOLLOW_BASE_MS)
-    val kwhAnim = remember { Animatable(if (AnimationStore.numberCount) 0f else remainingKwh) }
-    val daysAnim = remember { Animatable(if (AnimationStore.numberCount) 0f else remainingDays) }
+    // 名字仍叫 kwhAnim（它承载的是"大数字"），但社区版喂进来的是百分比 —— 见 remainingValue
+    // 社区版不走 0 起点：0.00 V 会被读成“电池已经没电了”，首帧就落在实测值上
+    val kwhAnim = remember {
+        Animatable(if (AnimationStore.numberCount && !isCommunity) 0f else remainingValue)
+    }
+    // 承载"预计可用"那个数：江夏是天数、社区是小时，同一个 Animatable 喂 different 的量
+    val expectedAnim = remember { Animatable(if (AnimationStore.numberCount) 0f else expectedValue) }
 
     // 与液柱同理：入场只播一次，之后是数据跟随。
-    // 注意 key 里必须有 remainingKwh / remainingDays —— 之前漏了它们，
+    // 注意 key 里必须有 remainingValue / expectedValue —— 之前漏了它们，
     // BLE 上报新电量后本效果不会重启，animateTo 拿到的还是首次捕获的旧值，
     // 屏幕上的数字就永远停在冷启动那一刻。
     // key 带上 easing：用户在设置里换了曲线类型，回到主页要重播一次入场，
@@ -211,55 +252,67 @@ fun HomeScreen(
     val introCounted = remember(AnimationStore.easing, AnimationStore.speed) { mutableStateOf(false) }
 
     LaunchedEffect(
-        isActive, introOpen, remainingKwh, remainingDays,
+        isActive, introOpen, remainingValue, expectedValue,
         AnimationStore.numberCount, AnimationStore.speed,
     ) {
         if (!isActive) return@LaunchedEffect
 
         if (!AnimationStore.numberCount) {
-            kwhAnim.snapTo(remainingKwh)
-            daysAnim.snapTo(remainingDays)
+            kwhAnim.snapTo(remainingValue)
+            expectedAnim.snapTo(expectedValue)
             return@LaunchedEffect
         }
 
+        /* 只有"江夏版度数"才从 0 滚上来。社区版那格是电压：
+         * 4.02 V 从 0.00 滚过去会被看成"电池空了又满"，所以直接落位。
+         * 预计可用（小时）是时长，两版都照旧滚。 */
+        val bigStartsAtZero = !isCommunity
+
         if (!introOpen) {
             // 停在 0 等启动窗退出；闸门开了会因 introOpen 变化重新触发本效果
-            kwhAnim.snapTo(0f)
-            daysAnim.snapTo(0f)
+            kwhAnim.snapTo(if (bigStartsAtZero) 0f else remainingValue)
+            expectedAnim.snapTo(0f)
             return@LaunchedEffect
         }
 
         if (!introCounted.value) {
             introCounted.value = true
-            kwhAnim.snapTo(0f)
-            daysAnim.snapTo(0f)
-            launch {
-                kwhAnim.animateTo(remainingKwh, tween(introMs, easing = easing))
+            kwhAnim.snapTo(if (bigStartsAtZero) 0f else remainingValue)
+            expectedAnim.snapTo(0f)
+            if (bigStartsAtZero) {
+                launch {
+                    kwhAnim.animateTo(remainingValue, tween(introMs, easing = easing))
+                }
             }
             launch {
-                daysAnim.animateTo(remainingDays, tween(introMs, easing = easing))
+                expectedAnim.animateTo(expectedValue, tween(introMs, easing = easing))
             }
         } else {
             // 数据更新 / 切页返回：从当前数字滑到新值，不归零重播
-            launch {
-                kwhAnim.animateTo(remainingKwh, tween(followMs, easing = easing))
+            if (bigStartsAtZero) {
+                launch {
+                    kwhAnim.animateTo(remainingValue, tween(followMs, easing = easing))
+                }
+            } else {
+                kwhAnim.snapTo(remainingValue)
             }
             launch {
-                daysAnim.animateTo(remainingDays, tween(followMs, easing = easing))
+                expectedAnim.animateTo(expectedValue, tween(followMs, easing = easing))
             }
         }
     }
 
     // 用电统计的柱子：真实模式只来自 ESP32 上报的采样点（UsageStore）；
     // 演示模式换成伪造的历史曲线（DemoUsage，同样按真实时段分桶，且不写统计库）。
-    // revision 变化 = 来了新采样点（设备每次上电取到的那一帧）；period 变化 = 切换了统计周期。
+    // revision 变化 = 来了新采样点（设备每次上电取到的那一帧）；period 变化 = 切换了统计周期；
+    // usageKind 变化 = 换了固件版本 —— 必须进 key，否则两套历史会串在一张图上。
     val demo = DemoModeStore.enabled
     val usageRevision by UsageStore.revision.collectAsState()
-    val usageBars = remember(usageRevision, StatsPeriodStore.period, demo) {
+    val usageBars = remember(usageRevision, StatsPeriodStore.period, demo, usageKind) {
         if (demo) {
-            DemoUsage.bars(StatsPeriodStore.period)
+            DemoUsage.bars(StatsPeriodStore.period, usageKind)
         } else {
-            UsageStore.bars(StatsPeriodStore.period)
+            UsageStore.bars(StatsPeriodStore.period, usageKind)
         }
     }
 
@@ -275,7 +328,8 @@ fun HomeScreen(
     ) {
         item {
             Text(
-                text = "宿舍电量",
+                // 社区版读的是板载电池，叫"宿舍电量"就是假的
+                text = if (isCommunity) "电池电量" else "宿舍电量",
                 style = MaterialTheme.typography.titleLarge,
                 modifier = Modifier.padding(horizontal = 16.dp),
             )
@@ -286,7 +340,7 @@ fun HomeScreen(
                 modifier = Modifier.fillMaxWidth(),
                 contentAlignment = Alignment.Center,
             ) {
-                LiquidPowerGauge(ratio = remainingRatio, isActive = isActive)
+                LiquidPowerGauge(ratio = remainingRatio, showReading = hasReading || isCommunity, isActive = isActive)
             }
         }
 
@@ -316,7 +370,7 @@ fun HomeScreen(
                     .padding(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                // 剩余电量卡片：度数放大作为视觉焦点
+                // 电量卡片：大数字作为视觉焦点。江夏=剩余度数，社区=机身电池当前电压
                 TonalCard(modifier = Modifier.weight(1f)) {
                     Column(
                         modifier = Modifier
@@ -333,7 +387,8 @@ fun HomeScreen(
                             )
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                "剩余电量",
+                                // 社区版这颗电池就是整机电源，标题直接说"电压"更准确
+                                if (isCommunity) "当前电压" else "剩余电量",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -346,16 +401,25 @@ fun HomeScreen(
                             verticalAlignment = Alignment.Bottom,
                         ) {
                             AutoFitNumber(
-                                text = formatOneDecimal(kwhAnim.value),
+                                // 社区版两位小数的电压（4.02），江夏版一位小数的度数（73.6）
+                                text = if (isCommunity) {
+                                    // 读不到电压就说"读不到"，别拿 0.00 充数
+                                    communityVolt?.let(::formatVoltage) ?: "—"
+                                } else {
+                                    if (hasReading) formatOneDecimal(kwhAnim.value) else "—"
+                                },
                                 color = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.weight(1f, fill = false),
                             )
-                            Text(
-                                "度",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(bottom = 4.dp),
-                            )
+                            // 没有值时不摆单位，否则会出现"— V"这种半截读数
+                            if (if (isCommunity) communityVolt != null else hasReading) {
+                                Text(
+                                    remainingUnit,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(bottom = 4.dp),
+                                )
+                            }
                         }
                     }
                 }
@@ -390,27 +454,44 @@ fun HomeScreen(
                             verticalAlignment = Alignment.Bottom,
                         ) {
                             AutoFitNumber(
-                                text = formatInteger(daysAnim.value),
+                                // 江夏版是天数（整数）；社区版换算成小时（一位小数）。
+                                // 社区版读不到 vbatp 时显示"—"——用 0 会被读成"马上就断电"。
+                                text = when {
+                                    !isCommunity -> if (hasReading) formatInteger(expectedAnim.value) else "—"
+                                    remainingHours == null -> "—"
+                                    else -> BatteryRuntime.value(expectedAnim.value)
+                                },
                                 color = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.weight(1f, fill = false),
                             )
-                            Text(
-                                "天",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(bottom = 4.dp),
-                            )
+                            // 社区版读不到电池百分比时连单位一起不画（"—— 小时"很怪）
+                            if (if (isCommunity) remainingHours != null else hasReading) {
+                                Text(
+                                    expectedUnit,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(bottom = 4.dp),
+                                )
+                            }
                         }
                     }
                 }
             }
         }
 
-        // 用电统计：卡片常驻（时段标签一直在），只有设备没上报过的时段不画柱子
+        // 用电统计：卡片常驻（时段标签一直在），只有设备没上报过的时段不画柱子。
+        // **两版都画**，只是量纲不同：江夏版纵轴是「度」（宿舍电量），
+        // 社区版纵轴是「%」（板载电池）—— 两套采样各自存在 UsageStore 里，互不覆盖。
         item {
             PowerBarChart(
-                title = usageTitle(StatsPeriodStore.period),
+                title = usageTitle(StatsPeriodStore.period, usageKind),
                 data = usageBars,
+                unit = if (isCommunity) "%" else "度",
+                // 社区版的百分比只保留整数：90.4% 读起来比 90% 啰嗦，而且柱间距窄
+                textOf = if (isCommunity) ::formatPercent else ::formatKwh,
+                // 最小量程：度数 0.5 度、百分比 2 个点。电池一天掉不了几个点，
+                // 量程给太小会把 0.1% 的采样抖动放大成剧烈起伏。
+                minSpan = if (isCommunity) 2f else 0.5f,
                 isActive = isActive,
             )
         }
@@ -426,6 +507,16 @@ private fun formatOneDecimal(value: Float): String {
 
 // 整数格式化（天数等不需要小数的值，滚动动画过程中始终取整）
 private fun formatInteger(value: Float): String {
+    return value.roundToInt().toString()
+}
+
+/** 电压两位小数（社区版主页大数字，如 4.02 V）—— 一位小数分不出 3.98/4.02 的差别 */
+private fun formatVoltage(value: Float): String {
+    return String.format(java.util.Locale.US, "%.2f", value)
+}
+
+/** 百分比整数（社区版柱状图用）：量程标注里已经带 % 了，这里只出数字 */
+private fun formatPercent(value: Float): String {
     return value.roundToInt().toString()
 }
 
@@ -492,6 +583,7 @@ private fun AutoFitNumber(
 @Composable
 private fun LiquidPowerGauge(
     ratio: Float,
+    showReading: Boolean,
     modifier: Modifier = Modifier,
     isActive: Boolean = true,
 ) {
@@ -547,8 +639,14 @@ private fun LiquidPowerGauge(
     // key 带上 easing：换曲线类型后重播一次入场，直观对比线性 / 贝塞尔
     val introFilled = remember(AnimationStore.easing, AnimationStore.speed) { mutableStateOf(false) }
 
+    // 上一刻本页是不是前台。切走时置 false，切回来第一帧就能知道"这段变化没人看见过"。
+    val wasActive = remember { mutableStateOf(false) }
+
     LaunchedEffect(isActive, introOpen, ratio, AnimationStore.batteryFill, AnimationStore.speed) {
-        if (!isActive) return@LaunchedEffect
+        if (!isActive) {
+            wasActive.value = false
+            return@LaunchedEffect
+        }
 
         if (!AnimationStore.batteryFill) {
             fillRatio.snapTo(ratio)
@@ -564,6 +662,7 @@ private fun LiquidPowerGauge(
         if (!introFilled.value) {
             // 冷启动的第一次：从空涨到目标水位
             introFilled.value = true
+            wasActive.value = true
             fillRatio.snapTo(0f)
             fillRatio.animateTo(
                 targetValue = ratio,
@@ -572,16 +671,34 @@ private fun LiquidPowerGauge(
                     easing = easing,
                 ),
             )
+        } else if (!wasActive.value) {
+            // 从别的页回来：离开这段时间水位变了也没人看见，**直接落位、不补播动画**。
+            // 以前这里会 animateTo 一遍"从旧水位涨到新水位"，而社区版的百分比来自
+            // 电压采样，离开几十秒就可能差 1 个点 —— 每次切回来都演一遍这个 1 个点的
+            // 追赶，个位就在 91/92 之间闪一下。看不见的变化不该有动画。
+            wasActive.value = true
+            fillRatio.snapTo(ratio)
         } else {
-            // 数据更新 / 切页返回：从当前水位续涨（或回落），不复位、不重播。
+            wasActive.value = true
+            // 人在本页时数据更新：从当前水位续涨（或回落），不复位、不重播。
             // 时长比入场短 —— 这是"数值变化"的反馈，不该让用户再等一遍入场时长。
-            fillRatio.animateTo(
-                targetValue = ratio,
-                animationSpec = tween(
-                    durationMillis = followMs,
-                    easing = easing,
-                ),
-            )
+            //
+            // 但变化不足 1 个百分点时**不要跑动画**：液面挪不到 1px，中间数字却要
+            // 从 92.0 挪到 91.0，边界那一格（0.92f×100 在 Float 里可能是 91.99999）
+            // 就会让个位在 91/92 之间闪一下 —— 社区版尤其明显，它的百分比来自电压，
+            // 每 30s 采样一次、在放电曲线断点附近本来就有 ±1 的抖动。
+            // 直接落位：数字一次干净地变过去，不经过中间态。
+            if (abs(ratio - fillRatio.value) * 100f < 1f) {
+                fillRatio.snapTo(ratio)
+            } else {
+                fillRatio.animateTo(
+                    targetValue = ratio,
+                    animationSpec = tween(
+                        durationMillis = followMs,
+                        easing = easing,
+                    ),
+                )
+            }
         }
     }
 
@@ -611,6 +728,7 @@ private fun LiquidPowerGauge(
                         .background(surface, RoundedCornerShape(28.dp))
                         .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(28.dp)),
                 ) {
+                    if (!showReading) return@Canvas
                     val amplitude = 7.dp.toPx()
                     val wavelength = size.height / 1.4f
                     // 液体从左向右填充：液面在右侧，x 由 fillRatio 决定
@@ -659,7 +777,9 @@ private fun LiquidPowerGauge(
                         modifier = Modifier.padding(bottom = 6.dp),
                     )
                     Text(
-                        text = "${(fillRatio.value * 100).toInt()}",
+                        // 四舍五入，别截断：Float 里 0.92f×100 可能是 91.99999，
+                        // toInt() 会把 92% 显示成 91% —— 动画一动就在 91/92 之间闪。
+                        text = if (showReading) "${(fillRatio.value * 100f).roundToInt()}" else "—",
                         fontSize = 44.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurface,
@@ -668,9 +788,7 @@ private fun LiquidPowerGauge(
                         text = "%",
                         fontSize = 24.sp,
                         fontWeight = FontWeight.SemiBold,
-                        // 与左侧数字同色：原来用 onSurfaceVariant，在深色下偏灰，
-                        // 和 44sp 的白色数字拼在一起像掉了一层
-                        color = MaterialTheme.colorScheme.onSurface,
+                        color = if (showReading) MaterialTheme.colorScheme.onSurface else Color.Transparent,
                         modifier = Modifier.padding(bottom = 6.dp),
                     )
                 }
@@ -694,6 +812,12 @@ private fun LiquidPowerGauge(
 private fun PowerBarChart(
     title: String,
     data: List<UsageStore.Bar>,
+    /** 纵轴单位：江夏版"度"，社区版"%" */
+    unit: String = "度",
+    /** 柱顶数字 / 量程文字的格式化：度数保留一位小数，百分比取整 */
+    textOf: (Float) -> String = ::formatKwh,
+    /** 最小量程跨度：读数几乎没变化时，柱子不至于把微小抖动放大成剧烈起伏 */
+    minSpan: Float = 0.5f,
     isActive: Boolean = true,
 ) {
     val primary = MaterialTheme.colorScheme.primary
@@ -704,7 +828,7 @@ private fun PowerBarChart(
     val easing = AnimationStore.easing.composeEasing()
 
     // ── 纵轴量程：自适应 ────────────────────────────────────────────────
-    // 柱子画的是「那个时刻还剩多少度」。如果纵轴从 0 度画满整个容量（80 度），
+    // 柱子画的是「那个时刻还剩多少」。如果纵轴从 0 画满整个容量（80 度），
     // 宿舍一天只掉一两度，七根柱子会几乎等高、看不出任何趋势；所以量程跟着数据走：
     // 基线 = 最小值再往下留 20% 余量，顶端 = 最大值再往上留 5%，
     // 并在标题右侧把实际范围写成文字，避免被误读成「从 0 开始」。
@@ -712,8 +836,8 @@ private fun PowerBarChart(
     val hasAny = values.isNotEmpty()
     val lo = values.minOrNull() ?: 0f
     val hi = values.maxOrNull() ?: 0f
-    // 读数几乎没变化时给一个最小跨度，否则柱子会把 0.01 度的抖动放大成剧烈起伏
-    val span = (hi - lo).coerceAtLeast(0.5f)
+    // 读数几乎没变化时给一个最小跨度，否则柱子会把极小的抖动放大成剧烈起伏
+    val span = (hi - lo).coerceAtLeast(minSpan)
     val axisBase = (lo - span * 0.2f).coerceAtLeast(0f)
     val axisTop = hi + span * 0.05f
     val axisRange = (axisTop - axisBase).coerceAtLeast(0.1f)
@@ -725,7 +849,7 @@ private fun PowerBarChart(
         data.map { bar ->
             bar.kwh?.let { kwh ->
                 textMeasurer.measure(
-                    text = AnnotatedString(formatKwh(kwh)),
+                    text = AnnotatedString(textOf(kwh)),
                     style = TextStyle(
                         fontSize = 9.sp,
                         fontWeight = FontWeight.Medium,
@@ -831,7 +955,7 @@ private fun PowerBarChart(
                     Spacer(Modifier.weight(1f))
                     // 量程是自适应的，把范围写出来，柱高才不会被误读成「占满容量的比例」
                     Text(
-                        "${formatKwh(axisBase)}–${formatKwh(axisTop)} 度",
+                        "${textOf(axisBase)}–${textOf(axisTop)} $unit",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

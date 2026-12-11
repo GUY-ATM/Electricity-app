@@ -104,6 +104,17 @@ object DeviceConnectionStore {
         _state = snapshot
     }
 
+    /** 设备明确暂无读数；不把它当成真实的 0 度。 */
+    fun clearBatteryReading() {
+        if (!_state.hasReading) return
+        _state = _state.copy(
+            remainingKwh = 0f, remainingPercent = 0f, remainingDays = 0, lastSyncAt = 0L,
+        )
+        lastPersistAt = 0L
+        prefs?.edit()?.remove(KEY_KWH)?.remove(KEY_PERCENT)?.remove(KEY_DAYS)
+            ?.remove(KEY_SYNC_AT)?.apply()
+    }
+
     /**
      * 写入一帧电量。
      *

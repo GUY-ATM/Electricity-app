@@ -43,17 +43,9 @@ object BleProtocol {
      */
     const val WP_CHUNK_MAX = 238
 
-    /** 广播名匹配前缀，用于过滤目标设备 */
-    const val DEVICE_NAME_PREFIX = "BATT"
-
-    /**
-     * 目标设备的完整广播名（固件 `BLE_DEVICE_NAME`）。
-     *
-     * 与 [DEVICE_NAME_PREFIX] 的区别：前缀只用于"只看 ESP32"这个过滤开关；
-     * 这个常量用于**命中即停**——扫到它就不必再把 8 秒窗口跑满。
-     * 用 startsWith 匹配是为了兼容以后给多台设备加后缀（BATT-ESP32-01）。
-     */
-    const val DEVICE_NAME_TARGET = "BATT-ESP32"
+    /** 固件广播名，也作为带设备后缀的广播名前缀。 */
+    const val DEVICE_NAME_TARGET = "XiaoE"
+    const val DEVICE_NAME_PREFIX = DEVICE_NAME_TARGET
 
     /**
      * ATT MTU：默认 23 时 notify 只有 20 字节，装不下电量 JSON 帧。
@@ -253,7 +245,82 @@ object BleProtocol {
      *  装反了拨一下就行，不用重新接线、也不用改固件里的 AMB_REVERSE_DEF。 */
     const val ACTION_AMBIENT_REVERSE = "amb_rev"
 
-    /** 屏幕亮度取值范围（百分比）。固件侧按 0~100 截断，越界会被钳制。 */
+    /**
+     * 液面贴合方式（2026-12-08 新增）：value 为 [FIT_SHELL] / [FIT_GAP]。
+     *
+     * 两种状态指的是电池液柱（page_1_between）和电池外壳（page_1_ke）之间
+     * **留不留那道间隙**，两套数值都来自 Designer 的不同导出：
+     *
+     *   shell（贴合外壳，默认）：x=10 y=25 152×287 圆角 26
+     *   gap  （与外壳有间距）  ：x=14 y=29 144×279 圆角 20
+     *
+     * 空电遮罩 page_1_black 的高度（304）两套一致，所以**液面高度不变**，
+     * 切换只影响液柱四周那圈"黑边"的宽窄。固件收到后立即生效并写 NVS，
+     * 没有 pending 概念（这是一组纯 LVGL 几何，不需要联网、不需要重启）。
+     */
+    const val ACTION_LIQUID_FIT = "liquid_fit"
+
+    /** 贴合外壳：液柱四周贴着外壳内壁 */
+    const val FIT_SHELL = "shell"
+
+    /** 与外壳有间距：液柱四周留一道黑边 */
+    const val FIT_GAP = "gap"
+
+    /**
+     * 液面贴合方式的默认值：与当前工程 page_1_init.c 里的量法一致，
+     * 也就是"刷完固件什么都不点"时的样子。必须与固件 liquid_fit.h 的
+     * LIQUID_FIT_DEFAULT 保持一致。
+     */
+    const val LIQUID_FIT_DEFAULT = FIT_SHELL
+
+    /**
+     * 解析固件回传的贴合方式；无法识别返回 null。
+     * 固件 data 帧为了省字节（MTU 载荷只有 244）回的是单字符 "s"/"g"，
+     * ack.msg 回的是完整写法 "shell"/"gap"，旧固件还可能是 "0"/"1" —— 三种都认。
+     */
+    fun parseLiquidFit(text: String?): String? = when (text?.trim()?.lowercase()) {
+        FIT_SHELL, "s", "0" -> FIT_SHELL
+        FIT_GAP, "g", "1" -> FIT_GAP
+        else -> null
+    }
+
+    /**
+     * WiFi 凭证（2026-12-08 新增）：value 是对象 `{"ssid":..,"pass":..}`。
+     *
+     * 固件原来把 SSID / 密码写死在 battery_data.h 里，换个网络就得重新烧录。
+     * 现在 App 下发后固件写 NVS 并立即断开重连，不用重启设备。
+     *
+     * 为什么用对象而不是 `"ssid,pass"` 拼接：密码里带逗号/空格/引号太常见，
+     * 用分隔符迟早会被某个人的密码坑掉。无 value = 读当前 SSID，
+     * **密码永不回传**（data 帧只有 ssid 字段）。
+     */
+    const val ACTION_WIFI = "wifi"
+
+    /** SSID 上限（字节）：802.11 规范就是 32，固件按 33 开缓冲含结尾 '\0' */
+    const val WIFI_SSID_MAX = 32
+
+    /** 密码上限（字节）：WPA2 PSK 的 ASCII 形态最长 63 */
+    const val WIFI_PASS_MAX = 63
+
+    /**
+     * 按 **UTF-8 字节数**截断（不是按字符数）。
+     *
+     * SSID 允许中文，一个汉字 3 字节：按字符截 32 个汉字 = 96 字节，
+     * 固件那边 `strncpy` 就会把最后一个字劈成半个，屏幕/回显全是乱码。
+     * 这里退到字符边界再切，宁可少一个字也不产生非法 UTF-8。
+     */
+    fun takeUtf8Bytes(text: String, maxBytes: Int): String {
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        if (bytes.size <= maxBytes || maxBytes <= 0) return text
+        var end = maxBytes
+        // 0b10xxxxxx 是 UTF-8 的续字节：往前退到起始字节
+        while (end > 0 && (bytes[end].toInt() and 0xC0) == 0x80) end--
+        return String(bytes, 0, end, Charsets.UTF_8)
+    }
+
+    /**
+     * 屏幕亮度取值范围（百分比）。固件侧按 0~100 截断，越界会被钳制。
+     */
     const val BRIGHTNESS_MIN = 0
     const val BRIGHTNESS_MAX = 100
     const val BRIGHTNESS_DEFAULT = 100

@@ -41,6 +41,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberTopAppBarState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -55,6 +57,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.electry.myapplication.R
+import com.electry.myapplication.ble.BleManager
+import com.electry.myapplication.ble.FirmwareEdition
 import com.electry.myapplication.ui.component.LocalBottomBarInset
 import com.sukisu.ultra.ui.component.material.ExpressiveScaffold
 import com.sukisu.ultra.ui.component.material.SegmentedColumn
@@ -80,6 +84,9 @@ fun AboutScreen(
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(rememberTopAppBarState())
     val context = LocalContext.current
     val version = remember(context) { readVersionName(context.packageName, context) }
+    // 当前固件版本：由设备连上时发来的 hello / data 帧里的 "ed" 决定，落盘沿用上一次。
+    // 两版固件在屏幕外观上完全一样，关于页是用户自己"我刷的是哪版"的最后一处确认点。
+    val edition by BleManager.firmwareEdition.collectAsState()
 
     ExpressiveScaffold(
         topBar = {
@@ -105,7 +112,7 @@ fun AboutScreen(
             contentPadding = PaddingValues(bottom = LocalBottomBarInset.current + 16.dp),
             verticalArrangement = Arrangement.spacedBy(13.dp),
         ) {
-            item { IdentityCard(version = version) }
+            item { IdentityCard(version = version, edition = edition) }
 
             item {
                 SegmentedColumn(
@@ -185,7 +192,7 @@ fun AboutScreen(
  * 高度由内容决定，卡片更紧凑。
  */
 @Composable
-private fun IdentityCard(version: String) {
+private fun IdentityCard(version: String, edition: FirmwareEdition) {
     val scheme = MaterialTheme.colorScheme
     Surface(
         modifier = Modifier
@@ -220,14 +227,14 @@ private fun IdentityCard(version: String) {
             }
             Spacer(Modifier.height(18.dp))
             Text(
-                "宿舍电量管家",
+                "小e",
                 style = MaterialTheme.typography.headlineSmall,
                 fontWeight = FontWeight.Black,
                 textAlign = TextAlign.Center,
             )
             Spacer(Modifier.height(6.dp))
             Text(
-                "ESP32-S3 · 蓝牙电量监控",
+                "宿舍电量助手 · ESP32-S3",
                 style = MaterialTheme.typography.bodyMedium,
                 color = scheme.onPrimary.copy(alpha = 0.78f),
                 textAlign = TextAlign.Center,
@@ -245,6 +252,19 @@ private fun IdentityCard(version: String) {
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
                 )
             }
+            // 固件版本单独一行，不塞进上面那个版本号 chip：
+            // chip 是「App 版本」，这行是「屏里跑的是哪版固件」，两者会各自独立变化。
+            Spacer(Modifier.height(12.dp))
+            Text(
+                text = when (edition) {
+                    FirmwareEdition.JX -> "固件 · 江夏版（宿舍电量）"
+                    FirmwareEdition.COMMUNITY -> "固件 · 社区版（板载电池）"
+                    else -> "固件 · 尚未识别"
+                },
+                style = MaterialTheme.typography.labelMedium,
+                color = scheme.onPrimary.copy(alpha = 0.78f),
+                textAlign = TextAlign.Center,
+            )
         }
     }
 }

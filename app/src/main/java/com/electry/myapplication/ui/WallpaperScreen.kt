@@ -111,8 +111,13 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.electry.myapplication.ble.BleConnectionState
@@ -1650,7 +1655,48 @@ private fun HistoryStrip(
          * 而下面已经把行高锁死成这个动画值（内容不再参与撑高），不放大就会被裁。 */
         val fontScale = androidx.compose.ui.platform.LocalDensity.current.fontScale
         val detailMinH = 196.dp * fontScale.coerceAtLeast(1f)
-        val targetH = if (expanded != null) maxOf(thumbH, detailMinH) else thumbH
+        /* 展开的是横屏条目时，版式换成**上下层级**（2026-12-04 用户要求）：
+         * 上面一张横版大图、下面才是说明文字。所以行高要把两段加起来，
+         * 不再是"图和详情并排取大者"。 */
+        val expandedLandscape = expanded?.landscape == true
+        val lsW = maxWidth - gap
+        val lsH = lsW * (WP_SCREEN_W.toFloat() / WP_SCREEN_H)
+        /* 横屏展开时，说明块的高度**按真实排版量出来**，不再拍一个 196dp 的定值。
+         *
+         * 那条"名字底下一大段空白"就是这么来的：196dp 比真实内容高一截（文件名短的时候
+         * 还空着一整行），多出来的高度被 SpaceBetween 摊在内容与按钮之间；叠上
+         * `minLines = 2` 的强制第二行，肉眼看就是"名字下面先空一大块，才是那几行说明"。
+         *
+         * 这里用 TextMeasurer 把文件名按真实可用宽度排一遍（行数、是否换行都算）。
+         * 四行信息固定 bodySmall + 2dp 内边距，按钮 36dp，间隔照抄 [HistoryInfo]。
+         * 末尾 4dp 是排版取整的余量：宁可卡片底部松 4dp，也别把按钮裁掉一条。 */
+        val density = androidx.compose.ui.platform.LocalDensity.current
+        val textMeasurer = rememberTextMeasurer()
+        val stackedInfoH = if (expanded != null && expandedLandscape) {
+            val titleLayout = textMeasurer.measure(
+                text = AnnotatedString(expanded.name),
+                style = MaterialTheme.typography.titleLarge.merge(
+                    TextStyle(fontWeight = FontWeight.SemiBold),
+                ),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                constraints = Constraints(
+                    maxWidth = with(density) { (lsW - 6.dp).roundToPx() },
+                ),
+            )
+            val titleH = with(density) { titleLayout.size.height.toDp() }
+            val bodyH = with(density) {
+                MaterialTheme.typography.bodySmall.lineHeight.toDp()
+            } + 2.dp
+            titleH + 10.dp + bodyH * 4 + 14.dp + 36.dp + 4.dp
+        } else {
+            0.dp
+        }
+        val targetH = when {
+            expandedLandscape -> lsH + 12.dp + stackedInfoH
+            expanded != null -> maxOf(thumbH, detailMinH)
+            else -> thumbH
+        }
         val rowH by animateDpAsState(
             targetValue = targetH,
             animationSpec = tween(280, easing = FastOutSlowInEasing),
@@ -1709,6 +1755,49 @@ private fun HistoryStrip(
                             text = "没有更早的历史啦",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    return@HorizontalPager
+                }
+
+                /* 横屏条目展开：**上图下文**（2026-12-04 用户要求）。
+                 *
+                 * 原来收起/展开都按竖格子走，横屏记录只能在竖框里塞一张转 90° 的图，
+                 * 右边再挤一列详情 —— 图和字都憋屈。横屏的画本来就该横着看，
+                 * 所以这里给它满宽的 320:172 画幅，说明整段落到图片下面。
+                 *
+                 * 宽高都用 maxWidth 推，不依赖 rowH：图片按自己比例排，
+                 * 剩下的高度由下面的详情用 weight 吃掉。 */
+                if (expanded != null && expanded.landscape &&
+                    pageEntries.any { it.id == expanded.id }
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(end = gap),
+                    ) {
+                        HistoryThumb(
+                            thumb = thumbs[expanded.id],
+                            width = lsW,
+                            height = lsH,
+                            corner = 10.dp,
+                            frameLandscape = true,
+                            expanded = true,
+                            loaded = loadedId == expanded.id,
+                            onClick = onCollapse,
+                            onLongClick = { onDelete(expanded) },
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        HistoryInfo(
+                            entry = expanded,
+                            loaded = loadedId == expanded.id,
+                            uploading = uploading,
+                            canUpload = canUpload,
+                            onUpload = { onUpload(expanded) },
+                            onDelete = { onDelete(expanded) },
+                            onCollapse = onCollapse,
+                            modifier = Modifier.weight(1f),
+                            stacked = true,
                         )
                     }
                     return@HorizontalPager
@@ -1820,6 +1909,9 @@ private fun HistoryStrip(
 /**
  * 一张缩略图 = **设备真实会显示的那一屏**（172×320 等比）。
  *
+ * 横屏条目也不例外：它的 orig.jpg 是 640×344 的横画面，这里转 90° 立进竖格子，
+ * 见下面 [thumb] 分支的注释。整面墙始终是一排等高的竖条，不会有一张横的插在中间。
+ *
  * 为什么只有画面没有名字：用户认的是画面，`IMG_20261110_212530.gif` 这种串
  * 六条排在一起完全区分不出来。名字放到展开后的详情里。
  */
@@ -1830,12 +1922,17 @@ private fun HistoryThumb(
     width: Dp,
     height: Dp,
     corner: Dp,
+    frameLandscape: Boolean = false,
     expanded: Boolean,
     loaded: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
 ) {
     val primary = MaterialTheme.colorScheme.primary
+    /* 横屏缩略图要在 Canvas 里转 90° 再画，画笔在组合期建一次就够。 */
+    val thumbPaint = remember {
+        android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
+    }
     /* 展开 = 粗描边；已载入 = 角上一个点。两种状态分开表达：
      * "我正在看它"和"它就是当前素材"不是一回事。 */
     val ring by animateColorAsState(
@@ -1899,15 +1996,51 @@ private fun HistoryThumb(
             contentAlignment = Alignment.Center,
         ) {
             if (thumb != null) {
-                androidx.compose.foundation.Image(
-                    bitmap = thumb.asImageBitmap(),
-                    contentDescription = null,
-                    /* Fit 而不是 Crop：横屏条目的缩略图是 640×344，
-                     * 塞进这个竖着的格子里只会被裁成中间一条，认不出画面。
-                     * 竖向条目本身就和格子同比例，Fit 与 Crop 结果完全一样。 */
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxSize(),
-                )
+                /* 四种组合，只有"竖图 + 竖框"能直接交给 Image：
+                 *
+                 *  · 横图 + 竖框（收起态）：逆时针转 90° 立进竖格子，角度与编码端
+                 *    `translate(0,320)+rotate(-90)` 一致，等于设备屏实拍；
+                 *  · 横图 + 横框（展开的横屏条目）：画面本来就是正的，铺满即可；
+                 *  · 竖图 + 横框：只可能是旧记录缺 orig.jpg、退回了设备缓冲（172×320，
+                 *    里面是躺倒的画面），顺时针 90° 立回来才是横屏构图；
+                 *  · 竖图 + 竖框：原样，Fit。
+                 *
+                 * 转 ±90 之后画面占 bh×bw，cover 系数按转后的宽高算；不转就按原宽高算。 */
+                val bmpLandscape = thumb.width > thumb.height
+                val rotateDeg = when {
+                    !frameLandscape && bmpLandscape -> -90f
+                    frameLandscape && !bmpLandscape -> 90f
+                    else -> 0f
+                }
+                if (rotateDeg == 0f && !frameLandscape) {
+                    androidx.compose.foundation.Image(
+                        bitmap = thumb.asImageBitmap(),
+                        contentDescription = null,
+                        /* 竖向条目和格子同比例，Fit / Crop 结果完全一样，用 Fit 保守一些。 */
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    Canvas(Modifier.fillMaxSize()) {
+                        val bw = thumb.width.toFloat()
+                        val bh = thumb.height.toFloat()
+                        val kk = if (rotateDeg == 0f) {
+                            maxOf(size.width / bw, size.height / bh)
+                        } else {
+                            maxOf(size.width / bh, size.height / bw)
+                        }
+                        drawIntoCanvas { canvas ->
+                            val nc = canvas.nativeCanvas
+                            val save = nc.save()
+                            nc.translate(size.width / 2f, size.height / 2f)
+                            if (rotateDeg != 0f) nc.rotate(rotateDeg)
+                            nc.scale(kk, kk)
+                            nc.translate(-bw / 2f, -bh / 2f)
+                            nc.drawBitmap(thumb, 0f, 0f, thumbPaint)
+                            nc.restoreToCount(save)
+                        }
+                    }
+                }
             } else {
                 Icon(
                     Icons.Rounded.Image,
@@ -1959,16 +2092,23 @@ private fun HistoryInfo(
     onUpload: () -> Unit,
     onDelete: () -> Unit,
     onCollapse: () -> Unit,
+    modifier: Modifier = Modifier,
+    stacked: Boolean = false,
 ) {
     Column(
-        /* fillMaxHeight 而不是 heightIn(min = ...)：外层 Row 已经是固定高度（= rowH 动画值），
-         * 这里只要撑满它，不能反过来把行撑高 —— 那正是"弹一下"的来源。 */
-        modifier = Modifier
-            .fillMaxHeight()
+        /* fillMaxHeight 而不是 heightIn(min = ...)：外层已经是固定高度（横排时是 rowH
+         * 动画值，上图下文时是 weight 分到的剩余高度），这里只要撑满它，不能反过来
+         * 把父容器撑高 —— 那正是"弹一下"的来源。
+         *
+         * stacked（横屏展开的"上图下文"）例外：那里高度是**量着内容定的**，
+         * 再 fillMaxHeight + SpaceBetween 只会把余量摊到名字和四行说明之间，
+         * 也就是用户看到的那段空白。所以 stacked 用 Top，内容贴着图片往下排，
+         * 按钮紧跟最后一行，误差只会在卡片最底部，看不出来。 */
+        modifier = (if (stacked) modifier else modifier.fillMaxHeight())
             .padding(end = 6.dp),
         /* SpaceBetween 而不是 weight 的 Spacer：内容再长（超大字号、两行文件名）
          * 也只是把间距压成 0，不会把按钮顶出卡片、更不会裁掉。 */
-        verticalArrangement = Arrangement.SpaceBetween,
+        verticalArrangement = if (stacked) Arrangement.Top else Arrangement.SpaceBetween,
     ) {
         Column {
             Text(
@@ -1982,10 +2122,13 @@ private fun HistoryInfo(
                 },
                 /* minLines = 2：名字长短不再改变这块的高度。
                  * 短名字在宽列里本来只占一行，展开动画中途列宽从窄变宽时，
-                 * 内容高度会跟着掉一行 —— 现在锁死两行，高度恒定。 */
-                minLines = 2,
+                 * 内容高度会跟着掉一行 —— 现在锁死两行，高度恒定。
+                 *
+                 * 上图下文里不需要这条：那边宽度固定、高度是量出来的，
+                 * 锁两行只会在短名字下面留一整行空白。 */
+                minLines = if (stacked) 1 else 2,
                 maxLines = 2,
-                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                overflow = TextOverflow.Ellipsis,
             )
             Spacer(Modifier.height(10.dp))
             HistoryInfoLine("画质", qualityText(entry))
@@ -2001,9 +2144,14 @@ private fun HistoryInfo(
             HistoryInfoLine("时间", friendlyAgo(entry.usedAt))
         }
         /* 底下一排：上传是主操作（撑满剩余宽度），删除和取消都是图标，
-         * 免得在只有 200dp 宽的列里放三个带文字的按钮。 */
+         * 免得在只有 200dp 宽的列里放三个带文字的按钮。
+         *
+         * stacked 时这里不再靠 SpaceBetween 贴底，而是自己留 14dp 上间距 ——
+         * 这段间距已经算进 [HistoryStrip] 的 stackedInfoH 里，两边必须是同一个数。 */
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = if (stacked) 14.dp else 0.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {

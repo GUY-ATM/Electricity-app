@@ -36,9 +36,13 @@ object MediaSettingsStore {
     /**
      * 状态帧的主动上报间隔（毫秒）—— 用户在界面上看到的名字是「状态同步频率」。
      *
-     * 它只决定**多久把一次播放状态（进度/音量/标题）推给屏**，不参与歌词与封面的
-     * 传输：调快，屏上进度条和音量跟得更紧；调慢，省电但进度条会一格一格跳。
-     * 清单 C7 的默认值 3s 保留。
+     * 它只决定**多久校准一次**（进度/音量/标题），不再决定屏上进度条走得多细：
+     * 2026-12-04 起，摆件端自己按毫秒推进进度条，状态帧只用来对表（大偏差
+     * 直接贴、小偏差几百毫秒内吸收）。所以调到 10 秒也不会"一卡一卡"，
+     * 只影响拖动进度条之后屏上追过去的快慢（seek 有独立的立即补帧，见
+     * `MediaRepository` 的 SEEK_JUMP_MS）。
+     *
+     * 默认 3 秒保留：频率越高越费电，3 秒是"够跟手"和"别一直占着 BLE"的折中。
      */
     private var _reportIntervalMs by mutableStateOf(DEFAULT_INTERVAL_MS)
     val reportIntervalMs: Long get() = _reportIntervalMs

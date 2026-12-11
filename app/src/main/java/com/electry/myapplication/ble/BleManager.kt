@@ -23,6 +23,7 @@ import com.electry.myapplication.DeviceConnectionState
 import com.electry.myapplication.DeviceConnectionStore
 import com.electry.myapplication.DeviceScanStore
 import com.electry.myapplication.Esp32SettingsStore
+import com.electry.myapplication.UsageKind
 import com.electry.myapplication.UsageStore
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -48,6 +49,35 @@ enum class BleConnectionState {
     SCANNING,
     CONNECTING,
     CONNECTED,
+}
+
+/**
+ * 固件版本（= 电量数据从哪来）。同一份源码编出两份固件，靠 hello / data 帧的
+ * "ed" 字段自报家门（固件 src/fw_edition.h）：
+ *
+ *  - [JX] `"jx"` 江夏版：连 WiFi 拉宿舍电量，行为与历史版本完全一致。
+ *  - [COMMUNITY] `"sq"` 社区版：完全不联网，用板载电池（GPIO5 分压 + ADC）的
+ *    剩余电量替代宿舍剩余电量；`days` 恒为 0（没有电流采样，算不出可用天数）。
+ *
+ * [UNKNOWN] 是"还没收到标识"：首次连接的头几百毫秒、旧固件（不带 ed）、
+ * 以及断开之后都会落在这一档。界面必须把它当"老行为"处理，不能当成社区版。
+ */
+enum class FirmwareEdition(val tag: String, val label: String) {
+    UNKNOWN("", "未知"),
+    JX("jx", "江夏版"),
+    COMMUNITY("sq", "社区版");
+
+    /** 是否已经能确定是哪一版（UI 用它决定"要不要按未知/老固件处理"） */
+    val known: Boolean get() = this != UNKNOWN
+
+    companion object {
+        /** 从 "jx" / "sq" 反查；空串或旧固件缺失 → null（调用方保留原值） */
+        fun fromTag(tag: String?): FirmwareEdition? = when (tag?.trim()?.lowercase()) {
+            JX.tag -> JX
+            COMMUNITY.tag -> COMMUNITY
+            else -> null
+        }
+    }
 }
 
 /**
@@ -84,6 +114,11 @@ data class BatteryData(
     val vbatPercent: Int? = null,
     /** 固件是否已休眠（WiFi 已关，重新上电才能再取数/应用设置） */
     val asleep: Boolean = false,
+    /**
+     * 固件当前的液面贴合方式（"shell" / "gap"）。
+     * null = 旧固件没有该字段，界面按 [BleProtocol.LIQUID_FIT_DEFAULT] 显示。
+     */
+    val fit: String? = null,
     val timestamp: Long = 0L,
 )
 
@@ -196,6 +231,21 @@ object BleManager {
     val hardwareRoom: StateFlow<RoomConfig?> = _hardwareRoom.asStateFlow()
 
     /**
+     * 这台设备烧的是哪一版固件（江夏版 / 社区版）。
+     *
+     * 来源两处，互为兜底：
+     *  - 连接建立的 **hello 帧**（{"type":"hello","ed":"jx"|"sq","name":…,"src":…}），
+     *    不依赖电量快照，连上就有 —— 江夏版冷启动要先联网取数，可能十几秒才有
+     *    data 帧，这段时间里界面已经要知道自己在跟哪一版说话；
+     *  - 之后每个 **data 帧** 也带 "ed"，每 5 秒一次，漏一帧也能补上。
+     *
+     * 断开后刻意不清空、且会落盘到 [Esp32SettingsStore]：用户要求"认出新设备之前沿用上一次的
+     * 语义"，所以冷启动时这里直接带着上次的值（见 init）。真正换设备时，第一次 hello 会改写它。
+     */
+    private val _firmwareEdition = MutableStateFlow(FirmwareEdition.UNKNOWN)
+    val firmwareEdition: StateFlow<FirmwareEdition> = _firmwareEdition.asStateFlow()
+
+    /**
      * 演示模式：true 时完全不碰蓝牙栈，用 [pushDemoFrame] 每 5 秒伪造一帧数据，
      * 并把连接状态直接摆成 CONNECTED，让界面各处照常渲染"已连接 + 有数据"的样子。
      */
@@ -221,6 +271,20 @@ object BleManager {
 
     private val _log = MutableStateFlow<String>("")
     val log: StateFlow<String> = _log.asStateFlow()
+
+    /**
+     * 连接失败时给用户看的一句话（null = 没有可说的，界面就不显示这块）。
+     *
+     * 只在一个场景下用：GATT 还没建起来就断了（status 133 之类）。
+     * 最常见的原因是**手机系统蓝牙里连过/配对过这台设备** —— 系统自己持有一条
+     * GATT 链路并会持续回连，App 的连接请求被挤掉，表现就是"扫得到、一点连接
+     * 就秒回未连接"。这种情况用户不可能自己从现象推出来，所以必须显式告诉他
+     * 去哪儿取消配对（固件侧无从解决，重烧也没用）。
+     *
+     * 连接成功、或用户重新发起连接时清空。
+     */
+    private val _connectHint = MutableStateFlow<String?>(null)
+    val connectHint: StateFlow<String?> = _connectHint.asStateFlow()
 
     private var gatt: BluetoothGatt? = null
     private var dataChar: BluetoothGattCharacteristic? = null
@@ -324,6 +388,9 @@ object BleManager {
         if (initialized) return
         appContext = context.applicationContext
         initialized = true
+        // 恢复"上次连的那台是哪一版固件"：没连设备时界面沿用它的语义，
+        // 不然冷启动会先按江夏版渲染一屏，等连上再跳变成社区版。
+        _firmwareEdition.value = Esp32SettingsStore.firmwareEdition
     }
 
     fun isBluetoothEnabled(): Boolean = bluetoothAdapter?.isEnabled == true
@@ -627,6 +694,11 @@ object BleManager {
         stopScan()
         lastDevice = device
         _connectionState.value = BleConnectionState.CONNECTING
+        // 新的一次尝试：上一次的失败提示先撤掉，别让它跟着新状态一起显示
+        _connectHint.value = null
+        // **不在这里把版本清成 UNKNOWN**：用户要求"没认出设备之前保持上一次的语义"，
+        // 清掉会让界面在每次连接的那一两秒里退回江夏版，连上再跳变。
+        // 真换了一台设备，hello 帧在服务发现后几百毫秒内就会改写它。
         log("连接 ${device.address} …")
         // 供 UI 展示（Connected 状态读的是 connectedDevice）
         _connectedDevice.value = BleScanDevice(
@@ -653,6 +725,7 @@ object BleManager {
                 }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 log("GATT 已断开 (status=$status)")
+                _connectHint.value = connectFailureHint(status, g.device)
                 stopHeartbeat()   /* 链路没了就别再发 ping（重连上会在订阅完成后自动重开） */
                 _connectionState.value = BleConnectionState.DISCONNECTED
                 _connectedDevice.value = null
@@ -735,6 +808,8 @@ object BleManager {
             mediaEvent?.let { enqueueNotification(g, it) }
 
             _connectionState.value = BleConnectionState.CONNECTED
+            // 连上了就把上一次的失败提示清掉（它只在"连不上"时才成立）
+            _connectHint.value = null
             log(
                 "服务就绪，开始订阅 ${pendingCccd.size} 路通知" +
                     if (wpChar == null || wpStatChar == null) "（本固件无屏保上传通道）" else "",
@@ -875,6 +950,44 @@ object BleManager {
     // ============================ 帧解析 ============================
 
     /**
+     * 收到固件自报的版本后统一走这里：更新状态流 + 落盘。
+     *
+     * 落盘是为了"断开 / 冷启动时沿用上一次的语义"（见 [Esp32SettingsStore.firmwareEdition]）。
+     * 只在真的识别出 jx/sq 时调用，所以旧固件（不带 ed）不会把已记住的值冲掉。
+     */
+    private fun applyEdition(edition: FirmwareEdition) {
+        if (_firmwareEdition.value == edition) return
+        _firmwareEdition.value = edition
+        Esp32SettingsStore.setFirmwareEdition(edition)
+    }
+
+    /**
+     * 解析 **hello 帧**（连上后固件发的第一帧，走的是电量那条通知通道）。
+     *
+     * {"type":"hello","ed":"jx"|"sq","name":"江夏版"/"社区版","src":"宿舍电量"/"板载电池","proto":1}
+     *
+     * 为什么要单独认识它：江夏版冷启动要先连 WiFi 再打 HTTPS，`data` 帧最坏要十几秒
+     * 才来；这段时间里 App 已经连上了。没有 hello，界面只能靠"猜"，而猜错的代价是
+     * 社区版用户被塞一堆"查询房间 / 获取频率"—— 那些指令在社区版上不会做任何事。
+     *
+     * 旧固件根本不发这一帧，所以这里只是**多一条信息**，不影响任何既有流程。
+     */
+    private fun handleHelloFrame(obj: JSONObject?, text: String) {
+        val tag = frameText(obj, text, "ed")
+        val edition = FirmwareEdition.fromTag(tag)
+        if (edition != null) {
+            applyEdition(edition)
+        }
+        val name = frameText(obj, text, "name")
+        val src = frameText(obj, text, "src")
+        log(
+            "固件版本: ${edition?.label ?: name ?: "未知"}" +
+                (src?.let { "（数据源 $it）" } ?: "") +
+                (frameText(obj, text, "proto")?.let { " / 协议 v$it" } ?: ""),
+        )
+    }
+
+    /**
      * 解析 data 帧。
      *
      * 为什么不硬依赖 JSONObject：一次 notify 的载荷上限是 MTU-3，而 data 帧带着
@@ -886,10 +999,24 @@ object BleManager {
     private fun handleDataFrame(text: String) {
         try {
             val obj = runCatching { JSONObject(text) }.getOrNull()
-            if (frameText(obj, text, "type") != "data") return
+            val type = frameText(obj, text, "type")
+            if (type == "hello") {
+                handleHelloFrame(obj, text)
+                return
+            }
+            if (type == "no_reading") {
+                _batteryData.value = null
+                DeviceConnectionStore.clearBatteryReading()
+                return
+            }
+            if (type != "data") return
+
+            // 版本标识：固件把它放在 data 帧最前面（那一帧已经贴着 MTU 上限走，
+            // 万一被切尾巴，至少这个字段不会丢）。缺字段 = 旧固件，保留原值。
+            FirmwareEdition.fromTag(frameText(obj, text, "ed"))?.let { applyEdition(it) }
 
             val kwh = (frameNumber(obj, text, "kwh") ?: 0.0).toFloat()
-            // 百分比一律由 App 现算：kwh ÷ 用户设的容量上限。
+            // 百分比一般由 App 现算：kwh ÷ 用户设的容量上限。
             //
             // 为什么不再用帧里的 percent：那个值是固件按**它自己的编译期容量**算的
             // （有的板子写 80、有的写 200），用户在 App 里把上限改成别的数之后，
@@ -897,7 +1024,19 @@ object BleManager {
             // kwh 是唯一没被任何一端加工过的原始量，用它除以用户设的上限才自洽。
             // 例外：固件拉取失败会报 0，此时 percent 也是 0 —— 与旧行为一致，界面
             // 那边有 hasReading/首页占位兜着，不会显示成"空宿舍"。
-            val percent = (kwh / Esp32SettingsStore.dormCapacityKwh * 100f).coerceIn(0f, 100f)
+            //
+            // **社区版必须反过来**：它的 kwh 是"容量上限 × 板载电池百分比"折出来的
+            // （见固件 battery_data.cpp 的 comm_fill），本来就没有"度"这个实体。
+            // 而固件那边的容量是编译期默认 80 度（App 从不下发 cap，sendDormCapacity
+            // 目前没有任何调用点），用户把 App 的上限改成 200 之后，
+            // 40 度 / 200 度 = 20%，和屏上的 50% 当场打架。
+            // 所以社区版直接采信固件上报的 percent，不去做那次除法。
+            val fwPercent = (frameNumber(obj, text, "percent") ?: 0.0).toFloat()
+            val percent = if (_firmwareEdition.value == FirmwareEdition.COMMUNITY) {
+                fwPercent.coerceIn(0f, 100f)
+            } else {
+                (kwh / Esp32SettingsStore.dormCapacityKwh * 100f).coerceIn(0f, 100f)
+            }
 
             val data = BatteryData(
                 kwh = kwh,
@@ -914,6 +1053,8 @@ object BleManager {
                 vbatPercent = frameNumber(obj, text, "vbatp")?.toInt()?.takeIf { it in 0..100 },
                 // 休眠标志：缺失按"未休眠"处理（旧固件就是 WiFi 常开、随时能取数）
                 asleep = (frameNumber(obj, text, "sleep") ?: 0.0) != 0.0,
+                // 液面贴合方式：旧固件没有该字段，保持 null（界面按默认值显示）
+                fit = frameText(obj, text, "fit")?.let { BleProtocol.parseLiquidFit(it) },
                 timestamp = frameNumber(obj, text, "ts")?.toLong() ?: 0L,
             )
             _batteryData.value = data
@@ -924,10 +1065,20 @@ object BleManager {
             // Compose 状态，统一 post 到主线程，避免跨线程写状态时界面晚一帧才刷新。
             gattHandler.post {
                 DeviceConnectionStore.updateBattery(data.kwh, data.percent, data.days)
-                // 历史用电：只收正数读数（固件拉取失败会报 0，收下会凭空造出巨量用电）。
+                // 历史采样：只收正数读数（固件拉取失败会报 0，收下会凭空造出巨量用电）。
                 // 现在设备每个上电周期只取一次数，所以"每次上电"就是一个采样点，
                 // 10 分钟节流落在 UsageStore 里，不用在这里特殊处理。
-                UsageStore.record(data.kwh)
+                //
+                // **两版各存各的**（见 UsageKind）：
+                //   江夏版存剩余度数 —— 主页那张"今日剩余电量（度）"的柱子就是它；
+                //   社区版存剩余百分比 —— 它的 kwh 是"容量 × 百分比"折出来的虚数，
+                //     记进度数那份历史会把两种量纲混在一条时间轴（54.4 度和 68% 并肩），
+                //     所以只进百分比的库，两套互不覆盖。
+                if (_firmwareEdition.value == FirmwareEdition.COMMUNITY) {
+                    UsageStore.record(UsageKind.BATTERY_PCT, data.percent)
+                } else {
+                    UsageStore.record(UsageKind.DORM_KWH, data.kwh)
+                }
             }
 
             if (data.bright in BleProtocol.BRIGHTNESS_MIN..BleProtocol.BRIGHTNESS_MAX) {
@@ -936,6 +1087,9 @@ object BleManager {
             data.color?.let { _hardwareColor.value = it }
             data.poll?.let { _hardwarePollInterval.value = it }
             data.cal?.let { _hardwareCal.value = it }
+            // 液面贴合方式以硬件为准：冷启动/换设备后 App 手上可能什么都没有，
+            // 采纳一次就够（同值的重复帧不会触发写入）
+            data.fit?.let { Esp32SettingsStore.adoptLiquidFit(it) }
 
             // 房间：三个字段必须齐全（固件要么都发要么都不发），缺一个就当旧固件
             val bld = frameNumber(obj, text, "bld")?.toInt()
@@ -978,6 +1132,11 @@ object BleManager {
      *  - 没连接：用冷启动恢复的缓存读数（上次连接时留下的 kwh）。
      */
     fun recalcDormPercent() {
+        // 社区版没有"度"这个实体：kwh 是固件按自己的容量折出来的，percent 是板载电池的
+        // 真实读数。改 App 的容量上限只该影响"度数怎么显示"，不能反过来改百分比 ——
+        // 那会让液面和屏上的百分比当场对不上。
+        if (_firmwareEdition.value == FirmwareEdition.COMMUNITY) return
+
         val capacity = Esp32SettingsStore.dormCapacityKwh.coerceAtLeast(1f)
 
         val live = _batteryData.value
@@ -1090,6 +1249,16 @@ object BleManager {
                 if (ack.action == BleProtocol.ACTION_ROOM) {
                     RoomConfig.parse(ack.msg)?.let { _hardwareRoom.value = it }
                 }
+                // 液面贴合：ack.msg 回 "shell" / "gap"，采纳回来（固件无法识别时会拒收，
+                // 那时 ack.ok=false，走不到这里）
+                if (ack.action == BleProtocol.ACTION_LIQUID_FIT) {
+                    Esp32SettingsStore.adoptLiquidFit(ack.msg)
+                }
+                // WiFi：ack.msg 回的是**生效的 SSID**（固件会 trim、按 32 字节截断），
+                // 用设备那边的结果回显，而不是"我以为发过去的那个"
+                if (ack.action == BleProtocol.ACTION_WIFI) {
+                    Esp32SettingsStore.adoptWifiSsid(ack.msg)
+                }
             }
             log("指令回执: $ack")
         } catch (e: Exception) {
@@ -1165,6 +1334,41 @@ object BleManager {
      */
     fun sendDisplay(mode: String): Boolean =
         sendCommand(BleProtocol.ACTION_DISPLAY, mode)
+
+    /**
+     * 切换屏幕上的液面贴合方式（[BleProtocol.FIT_SHELL] / [BleProtocol.FIT_GAP]）。
+     *
+     * App 侧先落盘（未连接时下次连上自动补推），再由调用方决定要不要立刻下发 ——
+     * 和氛围灯那几个参数同一个约定。
+     */
+    fun sendLiquidFit(fit: String): Boolean =
+        sendCommand(BleProtocol.ACTION_LIQUID_FIT, fit)
+
+    /**
+     * 下发 WiFi 凭证（2026-12-08）。固件写 NVS 后立刻断开重连，不用重启设备。
+     *
+     * 用对象而不是 `"ssid,pass"`：密码里带逗号、空格、引号都很常见，
+     * 分隔符拼串迟早会被某个人的密码坑掉。
+     *
+     * 注意失败判定：这条指令只管"设备收下了" —— SSID 打错或密码不对时
+     * ack 照样是 ok，只是从此连不上网（屏幕不再刷新电量）。App 没办法替
+     * 用户验证，也不该假装能验证。
+     */
+    fun sendWifi(ssid: String, pass: String): Boolean {
+        val param = JSONObject()
+        param.put("ssid", ssid)
+        param.put("pass", pass)
+        return sendCommand(BleProtocol.ACTION_WIFI, param)
+    }
+
+    /**
+     * 查设备当前连的 SSID（不带 value）。
+     *
+     * 为什么不塞进 data 帧：那一帧已经 190 字节，离 MTU 载荷只剩五十来字节，
+     * 再加最长 32 字节的 SSID 会顶破 —— 截尾是静默的，整帧会一起废掉。
+     * 单独一条指令只在连接建立后发一次，代价可以忽略。
+     */
+    fun sendWifiQuery(): Boolean = sendCommand(BleProtocol.ACTION_WIFI)
 
     /** 当前连着的固件是否带壁纸上传通道（b474 + b475 都在才算） */
     val wallpaperChannelReady: Boolean
@@ -1456,6 +1660,7 @@ object BleManager {
             cal = ScreenCal(),
             vbatMv = DEMO_VBAT_MV,
             vbatPercent = DEMO_VBAT_PERCENT,
+            fit = Esp32SettingsStore.liquidFit,
             timestamp = System.currentTimeMillis(),
         )
         // 硬件侧参数也给成合法值，ESP32 设置页才不会整页"未同步"
@@ -1517,6 +1722,22 @@ object BleManager {
                 "$kwh 度"
             }
 
+            BleProtocol.ACTION_LIQUID_FIT -> {
+                // 演示模式：直接把 App 侧的值当成"固件已生效"，界面立刻能切
+                val fit = BleProtocol.parseLiquidFit(text) ?: return false
+                Esp32SettingsStore.setLiquidFit(fit)
+                fit
+            }
+
+            BleProtocol.ACTION_WIFI -> {
+                // 演示模式：当成设备收下了，界面照常回显 SSID
+                val obj = runCatching { JSONObject(text) }.getOrNull()
+                val ssid = obj?.optString("ssid").orEmpty().trim()
+                if (ssid.isEmpty()) return false
+                Esp32SettingsStore.setWifi(ssid, obj?.optString("pass").orEmpty())
+                ssid
+            }
+
             else -> return false
         }
         _commandAck.value = CommandAck(action, ok = true, msg = msg)
@@ -1527,6 +1748,39 @@ object BleManager {
     private fun log(msg: String) {
         _log.value = msg
         Log.d(TAG, msg)
+    }
+
+    /**
+     * 把"连接失败"翻译成用户能照着做的一句话。
+     *
+     * 只处理**建链阶段就断**的情况（status 133 / 8）—— 那种失败跟固件没关系，
+     * 是手机这边抢不到链路。最常见的原因是系统蓝牙里连过/配对过这台设备：
+     * 系统自己持有一条 GATT 链路且会持续回连，App 的连接请求被它挤掉，
+     * 现象就是"扫得到、一点连接就秒回未连接"（2026-12-08 实际踩到）。
+     *
+     * status == 0 是正常断开（用户主动断开 / 设备休眠断开），不提示。
+     * 其它状态码也没法给出可执行的建议，宁可不显示，别堆一屏噪音。
+     */
+    @SuppressLint("MissingPermission")
+    private fun connectFailureHint(status: Int, device: BluetoothDevice?): String? {
+        if (status == 0) return null
+        // bondState 读 bond 记录，不需要真去配对；读不到就当没配对
+        val bonded = try {
+            device?.bondState == BluetoothDevice.BOND_BONDED
+        } catch (e: SecurityException) {
+            false
+        }
+        return when {
+            bonded ->
+                "连不上：手机系统蓝牙里连过这台设备，系统自己占着它。" +
+                    "到「设置 → 蓝牙」里点它，取消配对/忘记此设备，再回来连。"
+            /* 133 = GATT_ERROR，建链阶段的通用失败码。不把 8（连接超时）
+             * 也算进来：那个多半只是设备走远了/没电，说成"被拒绝"会误导。 */
+            status == 133 ->
+                "连接被设备拒绝（133）：多半是系统蓝牙或别的程序正连着它，" +
+                    "先把那些连接断掉再试。"
+            else -> null
+        }
     }
 
     private val CLIENT_CHARACTERISTIC_CONFIG_UUID: UUID =

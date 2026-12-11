@@ -261,7 +261,7 @@ fun MainScreen() {
 
     // ── 查询房间：连接时把 App 里设过的房间推给硬件 ──────────────────────
     // 只在用户确实在 App 里设过（roomConfigured）时才推：没设过就说明硬件自己
-    // 的 NVS/编译期房间才是权威，App 不该用手上的默认值把人家覆盖掉。
+    // 的 NVS 配置保持不变；没有保存房间的设备继续等待用户设置。
     // 延后到配色之后（600ms + 300ms）：同一个特征连续写太密，GATT 会回"忙"。
     LaunchedEffect(bleState) {
         if (bleState != BleConnectionState.CONNECTED) return@LaunchedEffect
@@ -323,6 +323,29 @@ fun MainScreen() {
         if (bleState != BleConnectionState.CONNECTED) return@LaunchedEffect
         delay(2300)
         BleManager.sendDormCapacity(Esp32SettingsStore.dormCapacityKwh)
+    }
+
+    // ── 液面贴合方式：连接时补推一次 ────────────────────────────────────
+    // 固件自己会把上次选的存进 NVS，所以多数情况下这条是"推个同样的值"（幂等）。
+    // 它真正有用的场景是：换了一台新设备、或用户重装 App 后连上老设备 ——
+    // 那时 App 手上的选择才是"用户想要的"，硬件该跟上。
+    // 排在容量(2300)之后，同一特征连续写太密 GATT 会回"忙"。
+    LaunchedEffect(bleState) {
+        if (bleState != BleConnectionState.CONNECTED) return@LaunchedEffect
+        delay(2500)
+        BleManager.sendLiquidFit(Esp32SettingsStore.liquidFit)
+    }
+
+    // ── WiFi 名称：连接后**只查询，不推送** ──────────────────────────────
+    // 这里刻意不做"把本地存的凭证补推给设备"：
+    //   1. App 本地那份密码可能是旧的（用户在别的手机上改过设备），
+    //      每次连上都推一遍，等于一联网就把设备推下网；
+    //   2. 只有用户明确点「下发」才应该改设备联网配置 —— 那是会断网的写操作。
+    // 查询只为让界面显示"设备现在连的是哪个网"，密码固件从不回传。
+    LaunchedEffect(bleState) {
+        if (bleState != BleConnectionState.CONNECTED) return@LaunchedEffect
+        delay(2700)
+        BleManager.sendWifiQuery()
     }
 
     // 照搬 SukiSU 的 HorizontalPager 左右滑动机制：

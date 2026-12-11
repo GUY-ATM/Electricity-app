@@ -6,6 +6,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.electry.myapplication.ble.BleProtocol
+import com.electry.myapplication.ble.FirmwareEdition
 import com.electry.myapplication.ble.RoomConfig
 
 /**
@@ -39,6 +40,18 @@ object Esp32SettingsStore {
     private const val KEY_ROOM_NUMBER = "room_no"
     private const val KEY_ROOM_CONFIGURED = "room_set"
     private const val KEY_DORM_CAPACITY = "dorm_cap_kwh"
+    private const val KEY_FIRMWARE_EDITION = "fw_edition"
+
+    /**
+     * 液面贴合方式（"shell" / "gap"）。**同名 key 在固件 NVS 里也有一份**，
+     * 这里存的是 App 视角的"上次选的是哪个"，用于离线时界面回显。
+     */
+    private const val KEY_LIQUID_FIT = "liquid_fit"
+    /* WiFi 凭证：设备端连的是哪个网（2026-12-08）。
+     * 密码只存在 App 私有 SharedPreferences 里，**从不回读固件**；
+     * SSID 以固件回显为准（换手机/重装 App 也能看到设备实际连的网络）。 */
+    private const val KEY_WIFI_SSID = "wifi_ssid"
+    private const val KEY_WIFI_PASS = "wifi_pass"
 
     private lateinit var prefs: SharedPreferences
 
@@ -132,9 +145,56 @@ object Esp32SettingsStore {
 
     val dormCapacityKwh: Float get() = _dormCapacityKwh
 
+    /**
+     * 上一次连上的那台设备烧的是哪一版固件（江夏版 / 社区版）。
+     *
+     * **为什么要落盘、而且断开后不清**：两版固件的界面语义不一样 —— 江夏版讲"度数 / 预计天数"，
+     * 社区版根本没有"度"这个实体（电量来自板载电池的百分比）。如果只在连接后才切语义、
+     * 断开就退回默认，用户每次冷启动都会先看到一屏"江夏版语义"，等连上再跳变。
+     * 所以这里把"上次是哪一版"记住：没连设备时**沿用上一次的语义**，
+     * 真连上一台新设备后由 hello / data 帧的 `ed` 改写（并重新落盘）。
+     */
+    private var _firmwareEdition by mutableStateOf(FirmwareEdition.UNKNOWN)
+
+    val firmwareEdition: FirmwareEdition get() = _firmwareEdition
+
+    /**
+     * 液面贴合方式：[BleProtocol.FIT_SHELL]（贴着外壳）/ [BleProtocol.FIT_GAP]（留间距）。
+     *
+     * 语义与颜色同步不同：这是"屏幕上那一圈黑边有多宽"的**几何**开关，
+     * 不像亮度必须盯着实体屏调，也不像房间必须在固件里联网才有意义。
+     * 所以 App 存一份当权威、连上就补推一次，同时**采纳固件回显**
+     * （[adoptLiquidFit]）—— 用 GPIO 之外的途径改过、或换了台设备，
+     * 界面显示的仍然是硬件真实值。
+     */
+    private var _liquidFit by mutableStateOf(BleProtocol.LIQUID_FIT_DEFAULT)
+
+    val liquidFit: String get() = _liquidFit
+
+    /**
+     * 设备连接的 WiFi（2026-12-08 从固件里的 `#define BATTERY_WIFI_SSID` 挪到这里）。
+     *
+     * [_wifiSsid] 以**固件回显为准**：data 帧的 `ssid` 字段会覆盖它，
+     * 这样换手机、重装 App、或者用别的方式改过设备，界面显示的仍是设备实际连的网络。
+     *
+     * [_wifiPass] 只存在 App 本地：固件从不上传密码（没有这个必要，
+     * 而且多一处明文落盘就多一处泄露面）。它的用途是"再点开这张卡时
+     * 密码框不是空的"，用户不改密码就不用重打一遍。
+     */
+    private var _wifiSsid by mutableStateOf("")
+
+    val wifiSsid: String get() = _wifiSsid
+
+    private var _wifiPass by mutableStateOf("")
+
+    val wifiPass: String get() = _wifiPass
+
     fun init(context: Context) {
         if (::prefs.isInitialized) return
         prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        _firmwareEdition =
+            FirmwareEdition.fromTag(prefs.getString(KEY_FIRMWARE_EDITION, null))
+                ?: FirmwareEdition.UNKNOWN
         _colorSync = prefs.getBoolean(KEY_COLOR_SYNC, true)
         _ambientBright = prefs.getInt(KEY_AMBIENT_BRIGHT, BleProtocol.AMBIENT_BRIGHT_DEFAULT)
             .coerceIn(BleProtocol.AMBIENT_BRIGHT_MIN, BleProtocol.AMBIENT_BRIGHT_MAX)
@@ -149,6 +209,10 @@ object Esp32SettingsStore {
         _dormCapacityKwh = prefs.getFloat(KEY_DORM_CAPACITY, BleProtocol.DORM_CAPACITY_KWH)
             .coerceIn(BleProtocol.DORM_CAPACITY_MIN_KWH, BleProtocol.DORM_CAPACITY_MAX_KWH)
         _roomConfigured = prefs.getBoolean(KEY_ROOM_CONFIGURED, false)
+        _liquidFit = BleProtocol.parseLiquidFit(prefs.getString(KEY_LIQUID_FIT, null))
+            ?: BleProtocol.LIQUID_FIT_DEFAULT
+        _wifiSsid = prefs.getString(KEY_WIFI_SSID, "").orEmpty()
+        _wifiPass = prefs.getString(KEY_WIFI_PASS, "").orEmpty()
         _room = RoomConfig(
             building = prefs.getInt(KEY_ROOM_BUILDING, _room.building),
             code = prefs.getInt(KEY_ROOM_FLOOR, _room.code),
@@ -160,6 +224,20 @@ object Esp32SettingsStore {
         _colorSync = value
         if (::prefs.isInitialized) {
             prefs.edit().putBoolean(KEY_COLOR_SYNC, value).apply()
+        }
+    }
+
+    /**
+     * 记录上一次连上的固件版本（落盘）。
+     *
+     * 只有真的从 hello / data 帧认出来时才调用 —— 换设备、重连同一台都会走到这里；
+     * 断开与冷启动**不会**把它改回 UNKNOWN，界面就一直沿用上一次的语义。
+     */
+    fun setFirmwareEdition(value: FirmwareEdition) {
+        if (value == _firmwareEdition) return
+        _firmwareEdition = value
+        if (::prefs.isInitialized) {
+            prefs.edit().putString(KEY_FIRMWARE_EDITION, value.tag).apply()
         }
     }
 
@@ -217,6 +295,64 @@ object Esp32SettingsStore {
         if (v == _dormCapacityKwh) return
         _dormCapacityKwh = v
         if (::prefs.isInitialized) prefs.edit().putFloat(KEY_DORM_CAPACITY, v).apply()
+    }
+
+    /** 记录并持久化液面贴合方式。实际下发由调用方负责（未连接时下次连上自动补推）。 */
+    fun setLiquidFit(value: String) {
+        val v = BleProtocol.parseLiquidFit(value) ?: BleProtocol.LIQUID_FIT_DEFAULT
+        if (v == _liquidFit) return
+        _liquidFit = v
+        if (::prefs.isInitialized) prefs.edit().putString(KEY_LIQUID_FIT, v).apply()
+    }
+
+    /**
+     * 采纳固件回显的液面贴合方式（data 帧 / ack.msg）。
+     *
+     * 与房间的 [adoptHardwareRoom] 不同，这里**没有"用户设过就别采纳"的门槛**：
+     * 用户点了之后 App 也会把新值写进本地，两边本来就该一致；真正需要纠偏的场景
+     * 是"换了一台设备"或"固件被别的途径改过"，此时硬件才是真相。
+     */
+    fun adoptLiquidFit(value: String) {
+        val v = BleProtocol.parseLiquidFit(value) ?: return
+        if (v == _liquidFit) return
+        _liquidFit = v
+        if (::prefs.isInitialized) prefs.edit().putString(KEY_LIQUID_FIT, v).apply()
+    }
+
+    /**
+     * 记录用户填的 WiFi 凭证。实际下发由调用方负责
+     * （未连接时只存本地，下次连上补推）。
+     *
+     * SSID 与密码都按协议上限截断：固件的缓冲就那么大，
+     * 超长部分会在 BLE 那一层被截掉，不如在这里截、让界面显示的和设备上的一致。
+     */
+    fun setWifi(ssid: String, pass: String) {
+        val s = BleProtocol.takeUtf8Bytes(ssid.trim(), BleProtocol.WIFI_SSID_MAX)
+        val p = BleProtocol.takeUtf8Bytes(pass.trim(), BleProtocol.WIFI_PASS_MAX)
+        if (s == _wifiSsid && p == _wifiPass) return
+        _wifiSsid = s
+        _wifiPass = p
+        if (::prefs.isInitialized) {
+            prefs.edit()
+                .putString(KEY_WIFI_SSID, s)
+                .putString(KEY_WIFI_PASS, p)
+                .apply()
+        }
+    }
+
+    /**
+     * 采纳固件回显的 SSID（data 帧 / ack.msg）。硬件才是真相 ——
+     * 设备连的可能是别人配过的网络，App 这边只跟着显示，不反向覆盖。
+     * 密码不动：固件不会告诉我们密码。
+     */
+    fun adoptWifiSsid(ssid: String?) {
+        val s = BleProtocol.takeUtf8Bytes(
+            ssid?.trim().orEmpty(),
+            BleProtocol.WIFI_SSID_MAX,
+        )
+        if (s.isEmpty() || s == _wifiSsid) return
+        _wifiSsid = s
+        if (::prefs.isInitialized) prefs.edit().putString(KEY_WIFI_SSID, s).apply()
     }
 
     /**
