@@ -17,12 +17,12 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/GUY-ATM/Electricity-App?style=for-the-badge&color=2ecc71" alt="开源协议"></a>
-  <a href="https://github.com/GUY-ATM/Electricity-App/releases/latest"><img src="https://img.shields.io/github/v/release/GUY-ATM/Electricity-App?style=for-the-badge&color=ff6b81&label=%E4%B8%8B%E8%BD%BD%20APK" alt="下载 APK"></a>
-  <img src="https://img.shields.io/badge/platform-Android-3ddc84?style=for-the-badge&logo=android" alt="Android">
-  <img src="https://img.shields.io/badge/Kotlin-2.4-7f52ff?style=for-the-badge&logo=kotlin" alt="Kotlin">
-  <img src="https://img.shields.io/badge/Compose-Material%203%20Expressive-4285f4?style=for-the-badge&logo=jetpackcompose" alt="Compose">
-  <img src="https://img.shields.io/badge/BLE-ESP32--S3-e7352c?style=for-the-badge&logo=espressif" alt="ESP32-S3">
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/GUY-ATM/Electricity-App?color=2ecc71" alt="开源协议"></a>
+  <a href="https://github.com/GUY-ATM/Electricity-App/releases/latest"><img src="https://img.shields.io/github/v/release/GUY-ATM/Electricity-App?color=ff6b81&label=%E4%B8%8B%E8%BD%BD%20APK" alt="下载 APK"></a>
+  <img src="https://img.shields.io/badge/platform-Android-3ddc84?logo=android&logoColor=white" alt="Android">
+  <img src="https://img.shields.io/badge/Kotlin-2.4-7f52ff?logo=kotlin&logoColor=white" alt="Kotlin">
+  <img src="https://img.shields.io/badge/Compose-Material%203%20Expressive-4285f4?logo=jetpackcompose&logoColor=white" alt="Compose">
+  <img src="https://img.shields.io/badge/BLE-ESP32--S3-e7352c?logo=espressif&logoColor=white" alt="ESP32-S3">
 </p>
 
 > 这是一个**配套 App**：真正去查电量的是 ESP32-S3 桌面摆件（它连 WiFi、按固定频率请求学校的电量接口），
