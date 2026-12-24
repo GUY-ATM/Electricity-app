@@ -33,14 +33,8 @@ data class WallpaperUploadResult(
  */
 object WallpaperUploader {
 
-    /**
-     * 单次上传上限。
-     *
-     * 16 MB Flash 的 `anim` 分区约 10.4 MB（数据区 0x9EF000 ≈ 9.93 MB），
-     * 所以卡住的不是容量而是**传输时间**：6 MB 在 50 KB/s 下约 2 分钟，
-     * 再长用户会以为卡死。
-     */
-    private const val MAX_BYTES = 6 * 1024 * 1024
+    // 视频还要在 wp_begin 擦除旧壁纸前核对设备上报的实际限制。
+    private const val MAX_BYTES = VideoPack.LIMIT
 
     /** "已发 − 已收"的上限。太小会让带宽用不满，太大会在丢片时回退很远 */
     private const val WINDOW_BYTES = 16 * 1024
@@ -61,10 +55,12 @@ object WallpaperUploader {
         onProgress: (Float) -> Unit = {},
     ): WallpaperUploadResult = upload(wallpaper, expectAnimated = true, onProgress)
 
-    private suspend fun upload(
+    internal suspend fun upload(
         wallpaper: WallpaperPackage,
         expectAnimated: Boolean,
         onProgress: (Float) -> Unit,
+        wifiContext: android.content.Context? = null,
+        stage: (String) -> Unit = {},
     ): WallpaperUploadResult {
         val bytes = wallpaper.bytes
         if (bytes.isEmpty()) {
@@ -91,8 +87,22 @@ object WallpaperUploader {
             )
         }
 
+        if (bytes.getOrNull(6)?.toInt() in listOf(4, VideoPack.RAW)) {
+            if (!VideoPack.valid(bytes)) return WallpaperUploadResult(false, "视频壁纸数据不完整，请重新生成")
+            val caps = VideoPack.capabilities(BleManager.videoWallpaperCaps())
+                ?: return WallpaperUploadResult(false, "未确认视频容量，请检查连接和固件。原壁纸未改动。")
+            val count = (bytes[14].toInt() and 255) or ((bytes[15].toInt() and 255) shl 8)
+            val maxRate = if (bytes[6].toInt() == VideoPack.RAW) caps.raw else caps.jpeg
+            if (bytes[12].toInt() !in 1..maxRate) return WallpaperUploadResult(false,
+                "当前固件不支持该视频格式或帧率，请连接设备重新生成。原壁纸未改动。")
+            if (bytes.size > caps.bytes || count > caps.frames) return WallpaperUploadResult(false,
+                "设备上限 %.2f MiB、%d 帧，请更新分区和固件或缩短片段。原壁纸未改动。".format(caps.bytes/1048576.0,caps.frames))
+        } else if (bytes.size > 6 * 1024 * 1024) {
+            return WallpaperUploadResult(false, "图片和 GIF 上限 6 MiB，请降低画质或帧数")
+        }
         val total = bytes.size
         BleManager.resetWpProgress()
+        if (wifiContext != null) return WifiWallpaper.send(wifiContext, wallpaper, stage, onProgress)
 
         // 1) 声明总长度。固件会在这条指令里校验分区容量，并立刻作废旧壁纸的头扇区
         //    （等于"从现在起旧数据不可用"，所以失败时设备会退回电池界面，不会留着半张图）。

@@ -649,6 +649,18 @@ object WallpaperEncoder {
         val end = if (idx + 1 < frames) readU32(b, HEADER_SIZE + (idx + 1) * 4) else payloadLen
         if (off < 0 || end <= off || HEADER_SIZE + end > b.size) return null
 
+        if (format == VideoPack.RAW) {
+            if (off < frames*4 || end > b.size-HEADER_SIZE || end-off != VideoPack.RAW_BYTES) return null
+            return Bitmap.createBitmap(WP_SCREEN_W, WP_SCREEN_H, Bitmap.Config.RGB_565).apply {
+                copyPixelsFromBuffer(java.nio.ByteBuffer.wrap(b, HEADER_SIZE+off, end-off).slice())
+            }
+        }
+        if (format == 4) {
+            if (off < frames * 4 || end > b.size - HEADER_SIZE || end - off > 65536) return null
+            val options = android.graphics.BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.RGB_565 }
+            return android.graphics.BitmapFactory.decodeByteArray(b, HEADER_SIZE + off, end - off, options)
+                ?.takeIf { it.width == WP_SCREEN_W && it.height == WP_SCREEN_H }
+        }
         val bpp = when (format) {
             1 -> 4
             2 -> 8
@@ -719,7 +731,7 @@ object WallpaperEncoder {
     }
 
     /** ARGB 像素 → RGB565 小端字节流（LVGL / TFT_eSPI 的 swapBytes=true 口径） */
-    private fun rgb565(pixels: IntArray): ByteArray {
+    internal fun rgb565(pixels: IntArray): ByteArray {
         val out = ByteArray(pixels.size * 2)
         for (i in pixels.indices) {
             val v = to565(pixels[i])

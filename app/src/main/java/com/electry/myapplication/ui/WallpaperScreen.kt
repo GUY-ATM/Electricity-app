@@ -370,8 +370,21 @@ fun WallpaperScreen(onBack: () -> Unit) {
 
     /* 上传状态：进度直接订阅固件的 b475 通知，不自己估算 ——
      * 自己算出来的百分比在丢片回退时会对不上，反而让人以为卡住了。 */
+    val transfer = rememberWallpaperTransfer()
     var uploading by remember { mutableStateOf(false) }
-    val wpProgress by BleManager.wpProgress.collectAsState()
+    val bleProgress by BleManager.wpProgress.collectAsState()
+    val wpProgress = if (transfer.wifi) transfer.wifiProgress else bleProgress
+    fun uploadLabel(p: com.electry.myapplication.ble.WpProgress): String {
+        val percent = (p.fraction * 100).roundToInt()
+        if (transfer.wifi && p.received == 0) return transfer.status
+        val prefix = if (transfer.wifi) "已发送 " else ""
+        val suffix = when {
+            transfer.wifi && percent == 99 && transfer.status == "等待小e写入和校验" -> " · ${transfer.status}"
+            !transfer.wifi && p.state != "rx" -> " · ${p.state}"
+            else -> ""
+        }
+        return "$prefix${p.received / 1024} / ${p.total / 1024} KB（$percent%）$suffix"
+    }
     val connection by BleManager.connectionState.collectAsState()
     val connected = connection == BleConnectionState.CONNECTED
 
@@ -493,6 +506,7 @@ fun WallpaperScreen(onBack: () -> Unit) {
      *
      * mime 仍限制在 image 大类：GIF 在系统里就是 image/gif，能被匹配到；
      * 若放开成任意类型，用户选个 PDF 进来只会得到"读不出来"，不如一开始就过滤掉。 */
+    var video by remember { mutableStateOf<com.electry.myapplication.wallpaper.VideoSource?>(null) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         /* 尽量把读权限持久化：读文件是在下面这个协程里做的，中间若发生旋转/重建，
@@ -505,6 +519,15 @@ fun WallpaperScreen(onBack: () -> Unit) {
         }
         busy = true
         scope.launch {
+            if (context.contentResolver.getType(uri)?.startsWith("video/") == true || uri.lastPathSegment?.endsWith(".mp4",true)==true) {
+                try {
+                    video = withContext(Dispatchers.IO) { com.electry.myapplication.wallpaper.VideoSource.open(context,uri) }
+                } catch (ex: Exception) {
+                    android.widget.Toast.makeText(context,"无法读取 MP4，请检查文件或编码",android.widget.Toast.LENGTH_LONG).show()
+                } finally { busy = false }
+                return@launch
+            }
+            video = null
             val loaded = withContext(Dispatchers.IO) { WallpaperSource.load(context, uri) }
             busy = false
             if (loaded == null) return@launch
@@ -521,7 +544,7 @@ fun WallpaperScreen(onBack: () -> Unit) {
     }
 
     fun pick() {
-        picker.launch(arrayOf("image/*"))
+        if (!uploading && !busy) picker.launch(arrayOf("image/*", "video/mp4"))
     }
 
     fun build() {
@@ -712,6 +735,7 @@ fun WallpaperScreen(onBack: () -> Unit) {
             pickedName = entry.name
             pickedUri = if (src != null) entry.uri else null
             currentHistoryId = entry.id
+            if (src != null) pagerState.scrollToPage(0)
             transform = WallpaperTransform(entry.scale, entry.offsetX, entry.offsetY)
             /* 摆位是**画布像素**，横屏画布和竖屏画布不是同一个坐标系 ——
              * 不还原朝向的话，这条记录的构图会被按竖屏重算一遍，预览和成品对不上。 */
@@ -750,13 +774,12 @@ fun WallpaperScreen(onBack: () -> Unit) {
                 reloadHistory()
                 return@launch
             }
-            val result = if (p.animated) {
-                WallpaperUploader.uploadAnimated(p)
-            } else {
-                WallpaperUploader.uploadStatic(p)
-            }
+            val result = transfer.send(p)
             uploading = false
-            if (result.ok) reloadHistory()   // 刷新 usedAt，这条会浮到最前
+            if (result.ok) {
+                WallpaperHistory.touch(context,entry.id)
+                reloadHistory()
+            } else android.widget.Toast.makeText(context,result.message,android.widget.Toast.LENGTH_LONG).show()
         }
     }
 
@@ -806,6 +829,17 @@ fun WallpaperScreen(onBack: () -> Unit) {
         }
     }
 
+    val selectedVideo = video
+    if (selectedVideo != null) {
+        androidx.compose.runtime.key(selectedVideo) {
+            VideoWallpaperEditor(selectedVideo, connected, transfer, { video = null }, { pick() }) {
+                undoClear = null
+                WallpaperHistory.dropStaged(context)
+                reloadHistory()
+            }
+        }
+        return
+    }
     ExpressiveScaffold(
         topBar = {
             LargeFlexibleTopAppBar(
@@ -839,6 +873,7 @@ fun WallpaperScreen(onBack: () -> Unit) {
                  * 空态直接点画布选文件，已选时点卡片右上角的文件名 / 文件夹图标重新选。
                  * 一个页面只留一个选文件的入口，不再有两处做同一件事。 */
 
+                item { SegmentedColumn(content = listOf<@Composable () -> Unit>({ transfer.Selector(uploading || busy) })) }
                 /* ②' 最近上传：**整页的视觉重心**，缩略图尽可能大。
                  *
                  * 为什么是缩略图条（2026-11-11 用户要求）：用户认"哪张是上次那个"
@@ -877,8 +912,7 @@ fun WallpaperScreen(onBack: () -> Unit) {
                                         modifier = Modifier.fillMaxWidth().padding(end = 8.dp),
                                     )
                                     Text(
-                                        "${pr.received / 1024} / ${pr.total / 1024} KB" +
-                                            "（${(pr.fraction * 100).roundToInt()}%）",
+                                        uploadLabel(pr),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.padding(top = 4.dp, bottom = 6.dp, end = 8.dp),
@@ -936,7 +970,8 @@ fun WallpaperScreen(onBack: () -> Unit) {
                                     canUpload = connected && !busy,
                                     onSelect = { entry ->
                                         expandedHistoryId = entry.id
-                                        loadHistory(entry)
+                                        // Video history expands for direct re-upload, never as a processed preview.
+                                        if (entry.qualityName != "JPEG" && entry.qualityName != "RAW565") loadHistory(entry)
                                     },
                                     onCollapse = { expandedHistoryId = null },
                                     onUpload = { reuploadHistory(it) },
@@ -1381,11 +1416,11 @@ fun WallpaperScreen(onBack: () -> Unit) {
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 } else {
-                                    InfoRow("画质", built.quality.label + if (built.dither) " · 抖动" else "")
+                                    InfoRow("画质", if (built.bytes.getOrNull(6)?.toInt()==5) "视频 · RGB565 无损" else if (built.bytes.getOrNull(6)?.toInt()==4) "视频 · JPEG" else built.quality.label + if (built.dither) " · 抖动" else "")
                                     InfoRow("帧数", if (built.animated) "${built.frames} 帧 @ ${built.fps}fps" else "单帧")
                                     InfoRow("单帧", "%.1f KB".format(built.frameBytes / 1024f))
                                     InfoRow("总计", "%.1f KB".format(built.sizeKb))
-                                    InfoRow("传输预估", "%.0f 秒（@50 KB/s）".format(built.secondsAt(50 * 1024)))
+                                    if (transfer.wifi) InfoRow("传输方式", "Wi-Fi 直传") else InfoRow("传输预估", "%.0f 秒（@50 KB/s）".format(built.secondsAt(50 * 1024)))
                                     /* 耗时：占位文案早就写着"体积与耗时"，但之前只有体积。
                                      * 分帧给出"每帧 xx ms"，是为了让"快"这件事有据可查 ——
                                      * 静态图只有一帧，本来就只有几十毫秒。 */
@@ -1410,18 +1445,14 @@ fun WallpaperScreen(onBack: () -> Unit) {
                     Column {
                         val progress = wpProgress
                         if (uploading && progress != null) {
-                            /* 进度条用固件回报的"已连续写入 flash 的字节数"，
-                             * 不是 App 自己算的"发了多少" —— 丢片回退时后者会对不上，
-                             * 看起来像卡在 90% 不动。 */
+                            // BLE uses confirmed device bytes; Wi-Fi tracks the local TCP sender.
                             LinearProgressIndicator(
                                 progress = { progress.fraction },
                                 modifier = Modifier.fillMaxWidth(),
                             )
                             Spacer(Modifier.height(6.dp))
                             Text(
-                                "${progress.received / 1024} / ${progress.total / 1024} KB" +
-                                    "（${(progress.fraction * 100).roundToInt()}%）" +
-                                    if (progress.state == "rx") "" else " · ${progress.state}",
+                                uploadLabel(progress),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -1433,15 +1464,15 @@ fun WallpaperScreen(onBack: () -> Unit) {
                                 val p = pkg ?: return@Button
                                 uploading = true
                                 scope.launch {
-                                    val result = if (p.animated) {
-                                        WallpaperUploader.uploadAnimated(p)
-                                    } else {
-                                        WallpaperUploader.uploadStatic(p)
-                                    }
+                                    val result = transfer.send(p)
                                     uploading = false
                                     /* 只有真传成功了才记一笔：传一半断掉的那份在设备上
                                      * 也不成立（固件没写 commit），记下来只会误导用户。 */
-                                    if (result.ok) {
+                                    if (!result.ok) android.widget.Toast.makeText(context,result.message,android.widget.Toast.LENGTH_LONG).show()
+                                    if (result.ok && p.bytes.getOrNull(6)?.toInt() in listOf(4,5)) {
+                                        currentHistoryId?.let { WallpaperHistory.touch(context,it) }
+                                        reloadHistory()
+                                    } else if (result.ok) {
                                         WallpaperHistory.record(
                                             context = context,
                                             pkg = p,
@@ -2135,7 +2166,8 @@ private fun HistoryInfo(
             HistoryInfoLine(
                 "类型",
                 if (entry.animated) {
-                    "动图 · ${entry.frames} 帧 · ${entry.fps} fps"
+                    if (entry.qualityName == "JPEG" || entry.qualityName == "RAW565") "视频 · %.1f 秒 · %d FPS".format(entry.durationMs/1000f,entry.fps)
+                    else "动图 · ${entry.frames} 帧 · ${entry.fps} fps"
                 } else {
                     "静态图"
                 },
@@ -2230,6 +2262,8 @@ private fun HistoryInfoLine(label: String, value: String) {
 
 /** 画质那一行。旧记录可能带着已经不存在的枚举名，别让整个详情崩掉。 */
 private fun qualityText(entry: WallpaperHistoryEntry): String {
+    if (entry.qualityName == "RAW565") return "视频 · RGB565 无损"
+    if (entry.qualityName == "JPEG") return "视频 · JPEG"
     val q = runCatching { WallpaperQuality.valueOf(entry.qualityName) }.getOrNull()
     return buildString {
         append(q?.label ?: "未知画质")
@@ -2284,7 +2318,7 @@ private fun InfoRow(label: String, value: String) {
  * 每次只留一帧，旧的交给 GC。
  */
 @Composable
-private fun DevicePreview(
+internal fun DevicePreview(
     pkg: WallpaperPackage,
     landscape: Boolean,
     modifier: Modifier = Modifier,
@@ -2295,6 +2329,16 @@ private fun DevicePreview(
         if (pkg.frames <= 1) {
             value = pkg.preview
             return@produceState
+        }
+        if (pkg.bytes.getOrNull(6)?.toInt() in listOf(4,5)) {
+            val start=android.os.SystemClock.elapsedRealtime()
+            val hz=pkg.fps.coerceIn(1,30)
+            while (true) {
+                val slot=(android.os.SystemClock.elapsedRealtime()-start)*hz/1000
+                val frameIndex=(slot%pkg.frames).toInt()
+                withContext(Dispatchers.Default) { WallpaperEncoder.decodeFrame(pkg,frameIndex) }?.let {value=it}
+                delay((start+((slot+1)*1000+hz-1)/hz-android.os.SystemClock.elapsedRealtime()).coerceAtLeast(1))
+            }
         }
         val period = (1000L / pkg.fps.coerceAtLeast(1)).coerceIn(40L, 500L)
         var i = 0
@@ -2479,7 +2523,7 @@ private fun WallpaperPreview(
                 )
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    "上传动态 / 静态图片",
+                    "选择图片、GIF 或 MP4",
                     style = MaterialTheme.typography.labelMedium,
                     color = Color.White.copy(alpha = 0.75f),
                     textAlign = TextAlign.Center,

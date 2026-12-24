@@ -1214,6 +1214,9 @@ object BleManager {
                 // 设备已休眠：只暂存进 NVS，当前显示没变
                 pending = obj.optBoolean("pending", false),
             )
+            if (ack.action == "wp_ap" && !ack.ok) apReply?.complete(null)
+            if (ack.action == "wp_ready") apReply?.complete(if (ack.ok) ack.msg else null)
+            if (ack.action == "wp_caps") videoReply?.complete(if (ack.ok) ack.msg else null)
             _commandAck.value = ack
 
             /* pending 的 ack 一律不参与"硬件当前值"的同步：
@@ -1297,7 +1300,8 @@ object BleManager {
         // 注意该重载返回 int（BluetoothStatusCodes），不是 boolean。
         val status = g.writeCharacteristic(ch, bytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
         val ok = status == BluetoothStatusCodes.SUCCESS
-        log("下发指令(${if (ok) "已受理" else "失败:$status"}): ${obj}")
+        val label = if (action in setOf("wp_ap", "wp_close", "wifi")) action else obj.toString()
+        log("下发指令(${if (ok) "已受理" else "失败:$status"}): $label")
         return ok
     }
 
@@ -1375,6 +1379,34 @@ object BleManager {
         get() = wpChar != null && wpStatChar != null
 
     /** 开始一次壁纸上传。value 是 WPAK 文件**总字节数**（含 32 字节头） */
+    @Volatile private var videoReply: kotlinx.coroutines.CompletableDeferred<String?>? = null
+    @Volatile private var apReply: kotlinx.coroutines.CompletableDeferred<String?>? = null
+    suspend fun requestWallpaperAp(key: String): String? {
+        val device = gatt ?: return null
+        val reply = kotlinx.coroutines.CompletableDeferred<String?>()
+        synchronized(this) { if (apReply != null) return null; apReply = reply }
+        return try {
+            if (!sendCommand("wp_ap",key)) null else kotlinx.coroutines.withTimeoutOrNull(10000L) {
+                reply.await()?.takeIf { device === gatt && it.startsWith(key.substring(32,40) + ":") }
+            }
+        } finally { apReply = null }
+    }
+    suspend fun videoWallpaperCaps(): String? {
+        val caps = requestVideoCaps(3)
+        // Older firmware answers unknown versions with jpeg1, even with a large partition.
+        return if (caps == "jpeg1") requestVideoCaps(2) ?: caps else caps
+    }
+
+    private suspend fun requestVideoCaps(version: Int): String? {
+        val reply = kotlinx.coroutines.CompletableDeferred<String?>()
+        synchronized(this) { if (videoReply != null) return null; videoReply = reply }
+        val device = gatt ?: run { videoReply = null; return null }
+        return try {
+            if (!sendCommand("wp_caps", version)) null else
+                kotlinx.coroutines.withTimeoutOrNull(4000L) { reply.await() }?.takeIf { gatt === device }
+        } finally { videoReply = null }
+    }
+
     fun wpBegin(totalBytes: Int): Boolean =
         sendCommand(BleProtocol.ACTION_WP_BEGIN, totalBytes)
 

@@ -113,7 +113,7 @@ object WallpaperHistory {
      * 总字节上限跟着放大：12 条都按单条 6 MB 满载预留，否则条数够了也会被体积挤掉。 */
     private const val MAX_ENTRIES = 12
     private const val MAX_TOTAL_BYTES = 72L * 1024 * 1024
-    private const val MAX_ENTRY_BYTES = 6 * 1024 * 1024
+    private const val MAX_ENTRY_BYTES = VideoPack.LIMIT
 
     /* ======================== 路径 ======================== */
 
@@ -359,7 +359,11 @@ object WallpaperHistory {
                 requestedFps = requestedFps,
                 frameBytes = pkg.frameBytes,
                 bytes = pkg.bytes.size,
-                qualityName = pkg.quality.name,
+                qualityName = when (pkg.bytes.getOrNull(6)?.toInt()) {
+                    4 -> "JPEG"
+                    VideoPack.RAW -> "RAW565"
+                    else -> pkg.quality.name
+                },
                 dither = pkg.dither,
                 scale = transform.scale,
                 offsetX = transform.offsetX,

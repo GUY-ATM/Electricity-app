@@ -36,6 +36,7 @@ object AnimationStore {
     const val SPEED_MIN = 0.5f
     const val SPEED_MAX = 2.0f
     const val SPEED_STEP = 0.1f
+    private const val DEFAULT_SPEED = 0.5f
 
     /* ==================== 入场时间线（全页共用一个时钟） ====================
      * 唯一真源放在这里，因为**不止主页**要按它算时间：MainScreen 还得把
@@ -91,7 +92,7 @@ object AnimationStore {
      * 先后关系、错峰间隔、收尾时刻一起等比缩放，所以无论调到多少，
      * 整页动画依旧同时开始、同时结束，不会出现"某个动画先停了在等别的"。
      */
-    private var _speed by mutableStateOf(1f)
+    private var _speed by mutableStateOf(DEFAULT_SPEED)
     val speed: Float get() = _speed
 
     /**
@@ -117,7 +118,7 @@ object AnimationStore {
         _numberCount = prefs.getBoolean("animNumberCount", true)
         _barChart = prefs.getBoolean("animBarChart", true)
         _easing = AnimEasing.fromKey(prefs.getString("animEasing", null))
-        _speed = prefs.getFloat("animSpeed", 1f).coerceIn(SPEED_MIN, SPEED_MAX)
+        _speed = prefs.getFloat("animSpeed", DEFAULT_SPEED).coerceIn(SPEED_MIN, SPEED_MAX)
     }
 
     fun setBatteryFill(value: Boolean) {

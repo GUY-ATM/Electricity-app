@@ -55,8 +55,8 @@ object Esp32SettingsStore {
 
     private lateinit var prefs: SharedPreferences
 
-    /** 默认开：历史行为就是连接即同步，保持老用户习惯不变 */
-    private var _colorSync by mutableStateOf(true)
+    /** 默认关闭；已保存的用户选择优先。 */
+    private var _colorSync by mutableStateOf(false)
 
     /** 是否把 App 液面颜色同步到硬件。false 时硬件显示固件默认白。 */
     val colorSync: Boolean get() = _colorSync
@@ -75,14 +75,13 @@ object Esp32SettingsStore {
     val ambientBright: Int get() = _ambientBright
 
     /**
-     * 「播放音乐时开启氛围灯」总开关。默认 true —— 这盏灯此前一直是进媒体页就亮，
-     * 默认关掉等于悄悄改了老用户的行为；想关的人自己关一次，之后一直记得。
+     * 「播放音乐时开启氛围灯」总开关。默认关闭；已保存的用户选择优先。
      *
      * 实现上没有对应的固件寄存器：关就是把亮度下发成 0。固件收到 0 会补一帧全黑
      * 然后彻底停发，灯不亮、也不占 CPU，效果与"总开关"完全一致，但不用新增协议
      * 指令（`amb_bright` 一条就够，少一次固件改动就少一次烧录）。
      */
-    private var _ambientEnabled by mutableStateOf(true)
+    private var _ambientEnabled by mutableStateOf(false)
 
     val ambientEnabled: Boolean get() = _ambientEnabled
 
@@ -195,10 +194,10 @@ object Esp32SettingsStore {
         _firmwareEdition =
             FirmwareEdition.fromTag(prefs.getString(KEY_FIRMWARE_EDITION, null))
                 ?: FirmwareEdition.UNKNOWN
-        _colorSync = prefs.getBoolean(KEY_COLOR_SYNC, true)
+        _colorSync = prefs.getBoolean(KEY_COLOR_SYNC, false)
         _ambientBright = prefs.getInt(KEY_AMBIENT_BRIGHT, BleProtocol.AMBIENT_BRIGHT_DEFAULT)
             .coerceIn(BleProtocol.AMBIENT_BRIGHT_MIN, BleProtocol.AMBIENT_BRIGHT_MAX)
-        _ambientEnabled = prefs.getBoolean(KEY_AMBIENT_ENABLED, true)
+        _ambientEnabled = prefs.getBoolean(KEY_AMBIENT_ENABLED, false)
         _ambientFlowAmp = prefs.getInt(KEY_AMBIENT_FLOW_AMP, BleProtocol.AMBIENT_FLOW_AMP_DEFAULT)
             .coerceIn(BleProtocol.AMBIENT_FLOW_AMP_MIN, BleProtocol.AMBIENT_FLOW_AMP_MAX)
         _ambientFlowMs = prefs.getInt(KEY_AMBIENT_FLOW_MS, BleProtocol.AMBIENT_FLOW_MS_DEFAULT)
