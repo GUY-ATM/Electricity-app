@@ -75,7 +75,11 @@ data class WallpaperHistoryEntry(
     val savedAt: Long,
     /** 最后一次「上传成功」的时间，列表按它倒序 */
     val usedAt: Long,
-)
+    val videoUri: String? = null,
+    val clipStartMs: Int = 0,
+) {
+    val isVideo get() = qualityName == "JPEG" || qualityName == "RAW565"
+}
 
 /**
  * 屏保上传历史的本地存储（2026-11-10）。
@@ -307,6 +311,8 @@ object WallpaperHistory {
         /* 这一包是不是横屏构图。命中已有条目时要跟着更新 —— 同一份字节流也可能
          * 是"同一张图先横屏生成、再竖屏生成"里后来那一版。 */
         landscape: Boolean = false,
+        videoUri: String? = null,
+        clipStartMs: Int = 0,
     ): List<WallpaperHistoryEntry> = withContext(Dispatchers.IO) {
         if (pkg.bytes.size > MAX_ENTRY_BYTES) return@withContext readIndex(context)
 
@@ -326,6 +332,8 @@ object WallpaperHistory {
                 usedAt = now,
                 name = if (found.name.isBlank()) name ?: found.name else found.name,
                 uri = found.uri ?: uri,
+                videoUri = videoUri ?: found.videoUri,
+                clipStartMs = if (videoUri != null) clipStartMs else found.clipStartMs,
                 /* 文件还在的话，摆放参数可能被用户改过又重传了一次，跟着更新 */
                 scale = transform.scale,
                 offsetX = transform.offsetX,
@@ -372,6 +380,8 @@ object WallpaperHistory {
                 srcHeight = srcHeight,
                 durationMs = durationMs,
                 uri = uri,
+                videoUri = videoUri,
+                clipStartMs = clipStartMs,
                 landscape = landscape,
                 rev = WallpaperEncoder.ENCODE_REV,
                 savedAt = now,
@@ -572,8 +582,8 @@ object WallpaperHistory {
             val tmp = File(root, "$INDEX_FILE.tmp")
             tmp.writeText(JSONObject().put("version", 1).put("items", arr).toString())
             val target = File(root, INDEX_FILE)
-            if (target.exists()) target.delete()
-            tmp.renameTo(target)
+            // Same-directory rename replaces atomically, leaving the old index intact on failure.
+            android.system.Os.rename(tmp.absolutePath, target.absolutePath)
         }
         return kept
     }
@@ -603,6 +613,8 @@ object WallpaperHistory {
         put("sh", e.srcHeight)
         put("dur", e.durationMs)
         put("uri", e.uri ?: "")
+        put("videoUri", e.videoUri ?: "")
+        put("clipStartMs", e.clipStartMs)
         put("landscape", e.landscape)
         put("rev", e.rev)
         put("savedAt", e.savedAt)
@@ -629,6 +641,8 @@ object WallpaperHistory {
             srcHeight = o.optInt("sh", 0),
             durationMs = o.optInt("dur", 0),
             uri = o.optString("uri").takeIf { it.isNotBlank() },
+            videoUri = o.optString("videoUri").takeIf { it.isNotBlank() },
+            clipStartMs = o.optInt("clipStartMs", 0).coerceAtLeast(0),
             /* 这一版之前的条目没有这个字段 —— 那时只有竖屏，缺省 false 正是对的。 */
             landscape = o.optBoolean("landscape", false),
             /* 没写 rev 的一律当 0（旧算法），缓存命中判断会因此放过它们 */

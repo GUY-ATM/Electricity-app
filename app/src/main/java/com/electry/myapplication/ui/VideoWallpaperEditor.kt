@@ -87,7 +87,8 @@ internal fun VideoWallpaperEditor(src:VideoSource,connected:Boolean,transfer:Wal
                 status=r.message
                 if(r.ok) {
                     WallpaperHistory.record(ctx,result.pkg,edit.transform,src.name,null,src.width,src.height,
-                        edit.to-edit.from,result.pkg.fps,origin=edit.originCover(ctx),landscape=edit.wide)
+                        edit.to-edit.from,result.pkg.fps,origin=edit.originCover(ctx),landscape=edit.wide,
+                        videoUri=src.uri.toString(),clipStartMs=edit.from)
                     refresh();status="上传成功，已保存到最近上传"
                 }
             } catch(ex:CancellationException) {throw ex}
@@ -188,8 +189,33 @@ private fun VideoStrip(src:VideoSource,enabled:Boolean) {
     }
 }
 
+// Only the expanded card plays. Do not restart on progress or usedAt changes.
 @Composable
-private fun VideoView(e:VideoEdit,seek:Int,modifier:Modifier,error:()->Unit) {
+internal fun HistoryVideo(entry: WallpaperHistoryEntry) {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    var fallback by remember { mutableStateOf(entry.videoUri == null) }
+    var clip by remember { mutableStateOf<VideoEdit?>(null) }
+    var cached by remember { mutableStateOf<WallpaperPackage?>(null) }
+    LaunchedEffect(fallback) {
+        if (fallback) {
+            cached = WallpaperHistory.loadPackage(ctx, entry)
+        } else {
+            try {
+                val src = withContext(Dispatchers.IO) { VideoSource.open(ctx, android.net.Uri.parse(entry.videoUri)) }
+                val start = entry.clipStartMs
+                val end = start + entry.durationMs
+                require(start in 0 until end && end <= src.ms && src.width == entry.srcWidth && src.height == entry.srcHeight)
+                clip = VideoEdit(src, entry.landscape, start, end, WallpaperTransform(entry.scale, entry.offsetX, entry.offsetY))
+            } catch (ex: CancellationException) { throw ex }
+            catch (_: Exception) { fallback = true }
+        }
+    }
+    if (fallback) cached?.let { DevicePreview(it, entry.landscape, Modifier.fillMaxSize()) }
+    else clip?.let { VideoView(it, it.from, Modifier.fillMaxSize()) { fallback = true } }
+}
+
+@Composable
+internal fun VideoView(e:VideoEdit,seek:Int,modifier:Modifier,error:()->Unit) {
     var player by remember {mutableStateOf<MediaPlayer?>(null)}
     var active by remember {mutableStateOf<MediaPlayer?>(null)}
     AndroidView(modifier=modifier,factory={ ctx ->

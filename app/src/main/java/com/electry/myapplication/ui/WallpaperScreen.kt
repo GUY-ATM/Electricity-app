@@ -519,6 +519,7 @@ fun WallpaperScreen(onBack: () -> Unit) {
         }
         busy = true
         scope.launch {
+            expandedHistoryId = null
             if (context.contentResolver.getType(uri)?.startsWith("video/") == true || uri.lastPathSegment?.endsWith(".mp4",true)==true) {
                 try {
                     video = withContext(Dispatchers.IO) { com.electry.myapplication.wallpaper.VideoSource.open(context,uri) }
@@ -774,12 +775,14 @@ fun WallpaperScreen(onBack: () -> Unit) {
                 reloadHistory()
                 return@launch
             }
-            val result = transfer.send(p)
-            uploading = false
-            if (result.ok) {
-                WallpaperHistory.touch(context,entry.id)
-                reloadHistory()
-            } else android.widget.Toast.makeText(context,result.message,android.widget.Toast.LENGTH_LONG).show()
+            try {
+                val result = transfer.send(p)
+                if (result.ok) {
+                    // Reordering doesn't change files. Keep all existing bitmaps and the active selection.
+                    val updated = WallpaperHistory.touch(context, entry.id)
+                    if (updated.any { it.id == entry.id }) history = updated
+                } else android.widget.Toast.makeText(context,result.message,android.widget.Toast.LENGTH_LONG).show()
+            } finally { uploading = false }
         }
     }
 
@@ -983,6 +986,9 @@ fun WallpaperScreen(onBack: () -> Unit) {
                     }
                 }
 
+                if (history.any { it.id == expandedHistoryId && it.isVideo }) {
+                    item { OutlinedButton(onClick = { pick() }, enabled = !busy && !uploading, modifier = Modifier.fillMaxWidth()) { Text("选择新素材") } }
+                } else {
                 // ② 屏幕预览：172×320 等比，可拖动 / 双指缩放
                 item {
                     TonalCard {
@@ -1516,6 +1522,7 @@ fun WallpaperScreen(onBack: () -> Unit) {
                         }
                     }
                 }
+                }
             }
         }
     }
@@ -1654,8 +1661,11 @@ private fun HistoryStrip(
     val contentPages = groups.size.coerceIn(1, pageCount)
     val pager = rememberPagerState(pageCount = { pageCount })
 
-    LaunchedEffect(contentPages) {
-        if (pager.currentPage > contentPages - 1) pager.scrollToPage(contentPages - 1)
+    // Re-upload promotes the entry; follow its ID even if the number of pages is unchanged.
+    val selectedIndex = entries.indexOfFirst { it.id == expandedId }
+    LaunchedEffect(contentPages, expandedId, selectedIndex) {
+        val target = if (selectedIndex >= 0) selectedIndex / perPage else pager.currentPage.coerceAtMost(contentPages - 1)
+        if (pager.currentPage != target) pager.scrollToPage(target)
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
@@ -1808,6 +1818,7 @@ private fun HistoryStrip(
                             .padding(end = gap),
                     ) {
                         HistoryThumb(
+                            entry = expanded,
                             thumb = thumbs[expanded.id],
                             width = lsW,
                             height = lsH,
@@ -1860,6 +1871,7 @@ private fun HistoryStrip(
                             val w = if (isExpanded) focusW else thumbW
                             val h = if (isExpanded) rowH else thumbH
                             HistoryThumb(
+                                entry = entry,
                                 thumb = thumbs[entry.id],
                                 width = w,
                                 height = h,
@@ -1949,6 +1961,7 @@ private fun HistoryStrip(
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun HistoryThumb(
+    entry: WallpaperHistoryEntry,
     thumb: Bitmap?,
     width: Dp,
     height: Dp,
@@ -2079,6 +2092,9 @@ private fun HistoryThumb(
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(if (width >= 60.dp) 26.dp else 16.dp),
                 )
+            }
+            if (expanded && entry.isVideo) androidx.compose.runtime.key(entry.id) {
+                HistoryVideo(entry)
             }
         }
         if (loaded) {
